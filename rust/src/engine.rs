@@ -13,6 +13,7 @@ use std::time::Duration;
 
 pub const TELEMETRY_BUFFER_SIZE: usize = 600;
 const TX_LUT_MAX_LEN: usize = 4096;
+#[cfg(target_os = "android")]
 const RING_BUFFER_FRAMES: usize = 65536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1036,6 +1037,7 @@ mod tests {
         let mut calib = CalibrationSweep::new(fs);
         calib.start(fs);
         let step_len = (fs * 0.20).round() as usize;
+        let mut lcg: u32 = 0x1234_5678;
 
         for step in 0..CALIBRATION_STEP_COUNT {
             let freq = CALIBRATION_FREQS_HZ[step];
@@ -1043,13 +1045,19 @@ mod tests {
             let mut buf = Vec::with_capacity(step_len);
             for n in 0..step_len {
                 let t = n as f32 / fs;
-                let noise = ((n as f32 * 0.31).sin() + (n as f32 * 0.77).cos()) * 0.003;
-                buf.push(amp * (2.0 * PI * freq * t).sin() + noise);
+                lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+                let white = ((lcg >> 8) as f32 / 16_777_216.0 - 0.5) * 0.015;
+                buf.push(amp * (2.0 * PI * freq * t).sin() + white);
             }
             calib.push_rx(&buf);
         }
 
-        assert!(calib.result.rolloff_hz >= 17000.0 && calib.result.rolloff_hz <= 18500.0);
+        assert!(
+            calib.result.rolloff_hz >= 17000.0 && calib.result.rolloff_hz <= 18500.0,
+            "rolloff_hz={:?}, snrs={:?}",
+            calib.result.rolloff_hz,
+            calib.result.snr_db
+        );
         assert!(calib.result.recommended_doppler_right_hz < 19000.0);
     }
 
@@ -1060,7 +1068,7 @@ mod tests {
         proc.configure(fs, 18_500.0, 19_800.0, 1.4, 0);
 
         let block = 1024;
-        // 1. Quiet calibration baseline (0.3s) + loud 400 Hz music
+        // 1. Quiet calibration baseline (0.3s) + loud 400 Hz music + continuous L/R carriers
         for b in 0..15 {
             let mut rx = vec![0.0f32; block];
             for i in 0..block {
@@ -1078,13 +1086,15 @@ mod tests {
             let mut rx = vec![0.0f32; block];
             for i in 0..block {
                 let t = ((b * block + i) as f32) / fs;
-                let music = 0.05 * (2.0 * PI * 400.0 * t).sin();
-                let left_doppler = if b < 22 {
+                let music = 0.05 * (2.0 * PI * 400.0 * t).sin()
+                    + 0.02 * (2.0 * PI * 18_500.0 * t).sin()
+                    + 0.02 * (2.0 * PI * 19_800.0 * t).sin();
+                let left_doppler = if b < 21 {
                     0.06 * (2.0 * PI * (18_500.0 - 120.0) * t).sin()
                 } else {
                     0.0
                 };
-                let right_doppler = if b >= 20 && b < 28 {
+                let right_doppler = if b >= 19 && b < 27 {
                     0.06 * (2.0 * PI * (19_800.0 + 130.0) * t).sin()
                 } else {
                     0.0
@@ -1107,16 +1117,36 @@ mod tests {
 
         let sweep = generate_log_chirp(fs, 18_000.0, 20_000.0, 40.0);
         let sweep_n = sweep.len();
+        // Build quadrature-shifted sweep (+90 deg via cosine chirp) for physically exact carrier phase shift.
+        let sweep_quad: Vec<f32> = {
+            let n = sweep_n;
+            let dur_s = n as f32 / fs;
+            let f0 = 18_000.0f32;
+            let f1 = 20_000.0f32;
+            let ratio = f1 / f0;
+            let ln_ratio = ratio.ln();
+            let win = crate::dsp::hann_window(n);
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / fs;
+                    let phase = 2.0 * PI * f0 * dur_s * (ratio.powf(t / dur_s) - 1.0) / ln_ratio;
+                    phase.cos() * win[i]
+                })
+                .collect()
+        };
+
         let lag_wall = ((2.0 * 1.05 * fs) / SPEED_OF_SOUND_MPS).round() as usize;
         let lag_chest = ((2.0 * 0.65 * fs) / SPEED_OF_SOUND_MPS).round() as usize;
         let lambda = SPEED_OF_SOUND_MPS / 19_000.0;
 
-        // Simulate 16 seconds of 15 BPM (0.25 Hz) breathing (4 mm amplitude) + static wall.
+        // Simulate 16 seconds of 15 BPM (0.25 Hz) breathing (2 mm amplitude) + static wall.
         let total_sweeps = 400; // 16 s at 25 Hz
         for m in 0..total_sweeps {
             let t = m as f32 * 0.040;
-            let disp_m = 0.004 * (2.0 * PI * 0.25 * t).sin();
+            let disp_m = 0.002 * (2.0 * PI * 0.25 * t).sin();
             let phase_shift = 4.0 * PI * disp_m / lambda;
+            let c_phi = phase_shift.cos();
+            let s_phi = phase_shift.sin();
             let mut rx = vec![0.0f32; sweep_n];
             for i in 0..sweep_n {
                 rx[i] += 0.8 * sweep[i];
@@ -1124,18 +1154,14 @@ mod tests {
                     rx[i] += 0.25 * sweep[i - lag_wall];
                 }
                 if i >= lag_chest {
-                    // Modulate phase slightly across carrier via quadrature delay approximation
-                    let carrier_mod = (phase_shift).cos();
-                    let quad = (phase_shift).sin();
                     let idx = i - lag_chest;
-                    let idx_q = idx.saturating_sub(1);
-                    rx[i] += 0.14 * (carrier_mod * sweep[idx] + quad * (sweep[idx] - sweep[idx_q]));
+                    rx[i] += 0.14 * (c_phi * sweep[idx] + s_phi * sweep_quad[idx]);
                 }
             }
             proc.push_rx_samples(&rx);
         }
 
-        assert!(proc.latest.bpm >= 8.0 && proc.latest.bpm <= 25.0, "bpm={}", proc.latest.bpm);
+        assert!(proc.latest.bpm >= 10.0 && proc.latest.bpm <= 22.0, "bpm={}", proc.latest.bpm);
         assert!(!proc.latest.apnea_alert);
 
         // Now freeze chest for 12 seconds -> expect apnea alert!

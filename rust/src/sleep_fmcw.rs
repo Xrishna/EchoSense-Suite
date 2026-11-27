@@ -60,7 +60,7 @@ pub struct SleepFmcwProcessor {
     prev_mti: [Complex<f32>; SLEEP_RANGE_BINS],
     bin_resp_energy: [f32; SLEEP_RANGE_BINS],
     locked_bin: usize,
-    prev_phasor: Complex<f32>,
+    motion_axis: Complex<f32>,
 
     // Respiration bandpass (0.12 - 0.55 Hz at 25 Hz sweep rate) & metrics
     resp_hp: Biquad,
@@ -112,7 +112,7 @@ impl SleepFmcwProcessor {
             prev_mti: [Complex::new(0.0, 0.0); SLEEP_RANGE_BINS],
             bin_resp_energy: [0.0; SLEEP_RANGE_BINS],
             locked_bin: SLEEP_RANGE_BINS / 2,
-            prev_phasor: Complex::new(1.0, 0.0),
+            motion_axis: Complex::new(1.0, 0.0),
             resp_hp: Biquad::highpass(sweep_rate_hz, 0.12, 0.707),
             resp_lp: Biquad::lowpass(sweep_rate_hz, 0.55, 0.707),
             resp_history: [0.0; RESP_BUFFER_LEN],
@@ -346,15 +346,19 @@ impl SleepFmcwProcessor {
         broadband_mti: f32,
         chest_distance_m: f32,
     ) {
-        // Phase difference from previous sweep via conjugate multiply -> avoids +-pi wrap jumps.
-        let p_norm = (phasor.re * phasor.re + phasor.im * phasor.im).sqrt().max(1e-7);
-        let p_unit = Complex::new(phasor.re / p_norm, phasor.im / p_norm);
-        let d_phasor = p_unit * Complex::new(self.prev_phasor.re, -self.prev_phasor.im);
-        self.prev_phasor = p_unit;
+        // Project MTI displacement vector onto dominant complex motion axis (Oja's rule)
+        // so midpoint crossings do not cause 180-degree origin-flip frequency doubling.
+        let dot = self.motion_axis.re * phasor.re + self.motion_axis.im * phasor.im;
+        let updated_axis = Complex::new(
+            0.985 * self.motion_axis.re + 0.05 * dot * phasor.re,
+            0.985 * self.motion_axis.im + 0.05 * dot * phasor.im,
+        );
+        let axis_norm = (updated_axis.re * updated_axis.re + updated_axis.im * updated_axis.im).sqrt();
+        if axis_norm > 1e-6 {
+            self.motion_axis = Complex::new(updated_axis.re / axis_norm, updated_axis.im / axis_norm);
+        }
 
-        let delta_phi = d_phasor.im.atan2(d_phasor.re);
-        // Scale to physical displacement (mm) approx and pass through 0.12-0.55 Hz respiration bandpass.
-        let raw_disp = delta_phi * (p_norm / (p_norm + 0.01));
+        let raw_disp = self.motion_axis.re * phasor.re + self.motion_axis.im * phasor.im;
         let filtered = self.resp_lp.process(self.resp_hp.process(raw_disp));
 
         self.resp_history[self.resp_write] = filtered;

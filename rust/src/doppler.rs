@@ -302,8 +302,13 @@ impl DualToneDopplerProcessor {
                     self.left_peak_tick = None;
                     self.right_peak_tick = None;
                 } else if let (Some(t_push), Some(t_pull)) = (self.last_push_tick, self.last_pull_tick) {
-                    // Air Tap: symmetrical push followed rapidly by pull within 3..22 hops (~60..470 ms).
-                    if t_pull > t_push && (t_pull - t_push) <= 22 && self.tick_counter.saturating_sub(t_pull) <= 4 {
+                    // Air Tap: symmetrical bilateral push followed rapidly by pull within 3..22 hops (~60..470 ms).
+                    let bilateral = l_total.min(r_total) >= l_total.max(r_total) * 0.25;
+                    if bilateral
+                        && t_pull > t_push
+                        && (t_pull - t_push) <= 22
+                        && self.tick_counter.saturating_sub(t_pull) <= 4
+                    {
                         detected = DopplerGesture::AirTap;
                         self.last_push_tick = None;
                         self.last_pull_tick = None;
