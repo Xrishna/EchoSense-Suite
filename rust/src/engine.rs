@@ -2,7 +2,7 @@ use crate::doppler::{DopplerOutput, DualToneDopplerProcessor};
 use crate::dsp::{
     AccelLabProcessor, AccelMetrics, CalibrationResult, CalibrationSweep, ChirpOutput,
     ChirpSonarProcessor, CALIBRATION_FREQS_HZ, CALIBRATION_STEP_COUNT, CHIRP_FFT_SIZE, PDP_BINS,
-    VIBRATION_SPECTRUM_BINS,
+    TRACE_48K_LEN, VIBRATION_SPECTRUM_BINS,
 };
 use crate::sleep_fmcw::{SleepFmcwProcessor, SleepOutput};
 use std::f32::consts::PI;
@@ -138,6 +138,23 @@ impl TelemetrySnapshot {
         out[455..455 + VIBRATION_SPECTRUM_BINS].copy_from_slice(&self.accel.spectrum);
 
         TELEMETRY_BUFFER_SIZE
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EchoTrace48k {
+    pub pulse_seq: u32,
+    pub ir_48k: Vec<f32>,
+    pub raw_rx_48k: Vec<f32>,
+}
+
+impl Default for EchoTrace48k {
+    fn default() -> Self {
+        Self {
+            pulse_seq: 0,
+            ir_48k: vec![0.0; TRACE_48K_LEN],
+            raw_rx_48k: vec![0.0; TRACE_48K_LEN],
+        }
     }
 }
 
@@ -391,6 +408,7 @@ fn fill_log_chirp_lut(dst: &mut [f32], sample_rate: f32, f0: f32, f1: f32) {
 pub struct AcousticEngine {
     atomics: Arc<EngineAtomics>,
     telemetry: Arc<Mutex<TelemetrySnapshot>>,
+    latest_trace: Arc<Mutex<EchoTrace48k>>,
     accel_proc: Mutex<AccelLabProcessor>,
     worker_threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -400,6 +418,7 @@ impl AcousticEngine {
         Self {
             atomics: Arc::new(EngineAtomics::new()),
             telemetry: Arc::new(Mutex::new(TelemetrySnapshot::default())),
+            latest_trace: Arc::new(Mutex::new(EchoTrace48k::default())),
             accel_proc: Mutex::new(AccelLabProcessor::new()),
             worker_threads: Mutex::new(Vec::new()),
         }
@@ -489,6 +508,19 @@ impl AcousticEngine {
         }
     }
 
+    pub fn copy_latest_chirp_trace_48k(&self, out_ir: &mut [f32], out_raw_rx: &mut [f32]) -> i32 {
+        if out_ir.len() < TRACE_48K_LEN || out_raw_rx.len() < TRACE_48K_LEN {
+            return -1;
+        }
+        if let Ok(trace) = self.latest_trace.lock() {
+            out_ir[..TRACE_48K_LEN].copy_from_slice(&trace.ir_48k[..TRACE_48K_LEN]);
+            out_raw_rx[..TRACE_48K_LEN].copy_from_slice(&trace.raw_rx_48k[..TRACE_48K_LEN]);
+            trace.pulse_seq as i32
+        } else {
+            -1
+        }
+    }
+
     #[cfg(target_os = "android")]
     pub fn start(&self, mode: EngineMode, sample_rate_hz: i32, output_gain: f32) -> bool {
         self.stop();
@@ -535,10 +567,11 @@ impl AcousticEngine {
 
         let atomics_dsp = Arc::clone(&self.atomics);
         let telemetry_dsp = Arc::clone(&self.telemetry);
+        let trace_dsp = Arc::clone(&self.latest_trace);
         let dsp_handle = std::thread::Builder::new()
             .name("echosense-dsp".to_string())
             .spawn(move || {
-                run_dsp_worker(atomics_dsp, telemetry_dsp, consumer);
+                run_dsp_worker(atomics_dsp, telemetry_dsp, trace_dsp, consumer);
             });
 
         match dsp_handle {
@@ -590,6 +623,7 @@ impl AcousticEngine {
 fn run_dsp_worker(
     atomics: Arc<EngineAtomics>,
     telemetry: Arc<Mutex<TelemetrySnapshot>>,
+    latest_trace: Arc<Mutex<EchoTrace48k>>,
     mut consumer: rtrb::Consumer<f32>,
 ) {
     let mut fs = (atomics.sample_rate_hz.load(Ordering::Relaxed) as f32).max(8000.0);
@@ -709,6 +743,12 @@ fn run_dsp_worker(
                     };
                     chirp_rx_buf.drain(..advance.min(chirp_rx_buf.len()));
                     pulse_seq = pulse_seq.wrapping_add(1);
+
+                    if let Ok(mut trace) = latest_trace.lock() {
+                        trace.pulse_seq = pulse_seq;
+                        trace.ir_48k.copy_from_slice(chirp_proc.latest_ir_48k());
+                        trace.raw_rx_48k.copy_from_slice(chirp_proc.latest_rx_48k());
+                    }
 
                     if let Ok(mut snap) = telemetry.lock() {
                         populate_hw_stats(&atomics, &mut snap);
@@ -1201,5 +1241,24 @@ mod tests {
         assert!(restored.len() > 1400 && restored.len() < 1700, "len={}", restored.len());
         let peak = restored.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         assert!(peak > 0.5 && peak <= 1.0, "peak={}", peak);
+    }
+
+    #[test]
+    fn test_chirp_48khz_trace_capture() {
+        let fs = 48_000.0;
+        let mut proc = ChirpSonarProcessor::new(fs);
+        let chirp = proc.chirp_waveform().to_vec();
+        let lag_wall = ((2.0 * 1.40 * fs) / crate::dsp::SPEED_OF_SOUND_MPS).round() as usize;
+        let mut rx = vec![0.0f32; CHIRP_FFT_SIZE];
+        for (i, &c) in chirp.iter().enumerate() {
+            rx[512 + i] += c;
+            rx[512 + lag_wall + i] += 0.35 * c;
+        }
+        let out = proc.process_window(&rx);
+        assert_eq!(proc.latest_ir_48k().len(), TRACE_48K_LEN);
+        assert_eq!(proc.latest_rx_48k().len(), TRACE_48K_LEN);
+        assert!((proc.latest_ir_48k()[0] - 1.0).abs() < 0.05);
+        assert!(proc.latest_ir_48k()[lag_wall] > 0.20, "wall ir={}", proc.latest_ir_48k()[lag_wall]);
+        assert!(out.direct_snr_db > 15.0);
     }
 }

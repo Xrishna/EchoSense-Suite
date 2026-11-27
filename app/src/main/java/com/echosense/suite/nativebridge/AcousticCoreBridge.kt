@@ -88,6 +88,7 @@ data class TelemetrySnapshot(
 object AcousticCoreBridge {
     const val TELEMETRY_BUFFER_SIZE = 600
     const val PDP_BINS = 200
+    const val TRACE_48K_LEN = 1120
     const val CALIBRATION_STEP_COUNT = 13
     const val VIBRATION_SPECTRUM_BINS = 128
 
@@ -210,6 +211,13 @@ object AcousticCoreBridge {
         return decodeTelemetrySnapshot(scratchBuffer)
     }
 
+    fun copyLatestChirpTrace48k(outIr48k: FloatArray, outRawRx48k: FloatArray): Int {
+        if (!isAvailable() || outIr48k.size < TRACE_48K_LEN || outRawRx48k.size < TRACE_48K_LEN) {
+            return -1
+        }
+        return nativeCopyLatestChirpTrace48k(outIr48k, outRawRx48k)
+    }
+
     fun decodeTelemetrySnapshot(buf: FloatArray): TelemetrySnapshot {
         require(buf.size >= TELEMETRY_BUFFER_SIZE) {
             "Telemetry buffer must be at least $TELEMETRY_BUFFER_SIZE floats, got ${buf.size}"
@@ -303,4 +311,5 @@ object AcousticCoreBridge {
         outputSampleRateHz: Int,
     ): FloatArray
     private external fun nativePollTelemetry(outFloats: FloatArray): Int
+    private external fun nativeCopyLatestChirpTrace48k(outIr48k: FloatArray, outRawRx48k: FloatArray): Int
 }

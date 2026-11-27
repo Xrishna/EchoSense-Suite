@@ -48,6 +48,8 @@ import com.echosense.suite.ui.components.TelemetryPill
 import com.echosense.suite.ui.components.ZincCard
 import com.echosense.suite.ui.gestures.AirGesturesScreen
 import com.echosense.suite.ui.gestures.AirGesturesViewModel
+import com.echosense.suite.ui.slam.RoomSlamScreen
+import com.echosense.suite.ui.slam.RoomSlamViewModel
 import com.echosense.suite.ui.sonar.SonarProbeScreen
 import com.echosense.suite.ui.sonar.SonarViewModel
 import com.echosense.suite.ui.tv.TvHubScreen
@@ -80,14 +82,14 @@ enum class EchoWorkspace(
         title = "ELF-SLAM 3D Room Scanner",
         shortLabel = "Room 3D",
         icon = Icons.Rounded.ViewInAr,
-        phaseLabel = "Phase 4",
+        phaseLabel = "Phase 4 · Live",
         summary = "IMU corner segmentation, unified PDP 3D room wireframe builder, and ONNX / ExecuTorch ELF localisation hooks.",
     ),
     SLEEP_MONITOR(
         title = "Contactless Sleep Monitor",
         shortLabel = "Sleep",
         icon = Icons.Rounded.Bedtime,
-        phaseLabel = "Phase 4",
+        phaseLabel = "Phase 5",
         summary = "Bedside 18–20 kHz FMCW MTI respiration monitor, apnea pause detector (>10 s), and Room DB sleep history.",
     ),
     AIR_GESTURES(
@@ -116,6 +118,7 @@ enum class EchoWorkspace(
 @Composable
 fun EchoSenseShell(
     sonarViewModel: SonarViewModel,
+    roomSlamViewModel: RoomSlamViewModel,
     airGesturesViewModel: AirGesturesViewModel,
     tvHubViewModel: TvHubViewModel,
 ) {
@@ -233,6 +236,7 @@ fun EchoSenseShell(
             ) {
                 when (selectedWorkspace) {
                     EchoWorkspace.SONAR_PROBE -> SonarProbeScreen(viewModel = sonarViewModel)
+                    EchoWorkspace.ROOM_SLAM -> RoomSlamScreen(viewModel = roomSlamViewModel)
                     EchoWorkspace.AIR_GESTURES -> AirGesturesScreen(viewModel = airGesturesViewModel)
                     EchoWorkspace.TV_HUB -> TvHubScreen(viewModel = tvHubViewModel)
                     else -> PlannedWorkspacePane(workspace = selectedWorkspace)

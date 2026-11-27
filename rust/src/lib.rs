@@ -4,6 +4,7 @@ pub mod engine;
 pub mod sleep_fmcw;
 
 use engine::{AcousticEngine, EngineMode, TELEMETRY_BUFFER_SIZE};
+use dsp::TRACE_48K_LEN;
 use jni::objects::{JClass, JFloatArray, JObject};
 use jni::sys::{jboolean, jfloat, jfloatArray, jint, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
@@ -238,5 +239,32 @@ pub extern "system" fn Java_com_echosense_suite_nativebridge_AcousticCoreBridge_
         written as jint
     } else {
         0
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_echosense_suite_nativebridge_AcousticCoreBridge_nativeCopyLatestChirpTrace48k(
+    env: JNIEnv,
+    _class: JClass,
+    out_ir_48k: JFloatArray,
+    out_raw_rx_48k: JFloatArray,
+) -> jint {
+    let ir_len = env.get_array_length(&out_ir_48k).unwrap_or(0) as usize;
+    let raw_len = env.get_array_length(&out_raw_rx_48k).unwrap_or(0) as usize;
+    if ir_len < TRACE_48K_LEN || raw_len < TRACE_48K_LEN {
+        return -1;
+    }
+    let mut ir_buf = vec![0.0f32; TRACE_48K_LEN];
+    let mut raw_buf = vec![0.0f32; TRACE_48K_LEN];
+    let seq = engine().copy_latest_chirp_trace_48k(&mut ir_buf, &mut raw_buf);
+    if seq < 0 {
+        return -1;
+    }
+    if env.set_float_array_region(&out_ir_48k, 0, &ir_buf).is_ok()
+        && env.set_float_array_region(&out_raw_rx_48k, 0, &raw_buf).is_ok()
+    {
+        seq as jint
+    } else {
+        -1
     }
 }

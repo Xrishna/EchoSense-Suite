@@ -5,6 +5,7 @@ use std::sync::Arc;
 pub const SPEED_OF_SOUND_MPS: f32 = 343.0;
 pub const CHIRP_FFT_SIZE: usize = 8192;
 pub const PDP_BINS: usize = 200;
+pub const TRACE_48K_LEN: usize = 1120; // ~4.0 m two-way window at 48 kHz (2 * 4.0 * 48000 / 343)
 pub const ENVELOPE_MIN_M: f32 = 0.0;
 pub const ENVELOPE_MAX_M: f32 = 4.0;
 pub const PDP_MIN_M: f32 = 0.25;
@@ -205,6 +206,8 @@ pub struct ChirpSonarProcessor {
     fft_inv: Arc<dyn Fft<f32>>,
     scratch_buf: Vec<Complex<f32>>,
     envelope_buf: Vec<f32>,
+    latest_ir_48k: Vec<f32>,
+    latest_rx_48k: Vec<f32>,
     locked_direct_idx: Option<usize>,
 }
 
@@ -229,6 +232,8 @@ impl ChirpSonarProcessor {
             fft_inv,
             scratch_buf: vec![Complex::new(0.0, 0.0); CHIRP_FFT_SIZE],
             envelope_buf: vec![0.0; CHIRP_FFT_SIZE],
+            latest_ir_48k: vec![0.0; TRACE_48K_LEN],
+            latest_rx_48k: vec![0.0; TRACE_48K_LEN],
             locked_direct_idx: None,
         };
         processor.rebuild_reference();
@@ -269,6 +274,14 @@ impl ChirpSonarProcessor {
 
     pub fn chirp_waveform(&self) -> &[f32] {
         &self.chirp_samples
+    }
+
+    pub fn latest_ir_48k(&self) -> &[f32] {
+        &self.latest_ir_48k
+    }
+
+    pub fn latest_rx_48k(&self) -> &[f32] {
+        &self.latest_rx_48k
     }
 
     pub fn pri_samples(&self) -> usize {
@@ -402,6 +415,18 @@ impl ChirpSonarProcessor {
             .max(noise_rms * 10.0)
             .max(1e-5);
         let direct_denom = direct_peak.max(1e-5);
+
+        let inv_direct = 1.0 / direct_denom;
+        for lag in 0..TRACE_48K_LEN {
+            let idx = direct_idx + lag;
+            if idx < CHIRP_FFT_SIZE {
+                self.latest_ir_48k[lag] = (self.envelope_buf[idx] * inv_direct).min(2.0);
+                self.latest_rx_48k[lag] = rx_8192[idx];
+            } else {
+                self.latest_ir_48k[lag] = 0.0;
+                self.latest_rx_48k[lag] = 0.0;
+            }
+        }
 
         let mut envelope_bins = [0.0f32; PDP_BINS];
         for (b, out_val) in envelope_bins.iter_mut().enumerate() {

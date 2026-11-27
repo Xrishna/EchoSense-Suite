@@ -4,3 +4,4 @@
 -keepclassmembers class com.echosense.suite.nativebridge.AcousticCoreBridge {
     *;
 }
+-keep class ai.onnxruntime.** { *; }

@@ -8,12 +8,14 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import com.echosense.suite.ui.EchoSenseShell
 import com.echosense.suite.ui.gestures.AirGesturesViewModel
+import com.echosense.suite.ui.slam.RoomSlamViewModel
 import com.echosense.suite.ui.sonar.SonarViewModel
 import com.echosense.suite.ui.theme.EchoSenseTheme
 import com.echosense.suite.ui.tv.TvHubViewModel
 
 class MainActivity : ComponentActivity() {
     private val sonarViewModel: SonarViewModel by viewModels()
+    private val roomSlamViewModel: RoomSlamViewModel by viewModels()
     private val airGesturesViewModel: AirGesturesViewModel by viewModels()
     private val tvHubViewModel: TvHubViewModel by viewModels()
 
@@ -27,6 +29,7 @@ class MainActivity : ComponentActivity() {
             EchoSenseTheme {
                 EchoSenseShell(
                     sonarViewModel = sonarViewModel,
+                    roomSlamViewModel = roomSlamViewModel,
                     airGesturesViewModel = airGesturesViewModel,
                     tvHubViewModel = tvHubViewModel,
                 )
