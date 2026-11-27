@@ -108,7 +108,7 @@ val buildRustAcousticCore by tasks.registering(Exec::class) {
         cargoNdkExe,
         "ndk",
         "-t", "arm64-v8a",
-        "-p", "34",
+        "--platform", "34",
         "-o", jniLibsDir.absolutePath,
         "build",
         "--release"
