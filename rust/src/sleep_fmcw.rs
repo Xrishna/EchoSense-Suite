@@ -54,10 +54,12 @@ pub struct SleepFmcwProcessor {
     rx_ring: Vec<f32>,
     rx_pos: usize,
     rx_hop_accum: usize,
+    rx_total_samples: usize,
 
     // 2-stage MTI clutter state across range bins
     clutter_iir: [Complex<f32>; SLEEP_RANGE_BINS],
     clutter_initialized: bool,
+    prev_z: [Complex<f32>; SLEEP_RANGE_BINS],
     prev_mti: [Complex<f32>; SLEEP_RANGE_BINS],
     bin_resp_energy: [f32; SLEEP_RANGE_BINS],
     locked_bin: usize,
@@ -67,12 +69,19 @@ pub struct SleepFmcwProcessor {
     // Respiration bandpass (0.12 - 0.55 Hz at 25 Hz sweep rate) & metrics
     resp_hp: Biquad,
     resp_lp: Biquad,
+    effort_lp_a: Biquad,
+    effort_lp_b: Biquad,
     resp_history: [f32; RESP_BUFFER_LEN],
     resp_write: usize,
     resp_filled: usize,
+    effort_history: [f32; 16],
+    effort_write: usize,
+    effort_filled: usize,
 
     sweep_rate_hz: f32,
     baseline_resp_rms: f32,
+    baseline_effort_rms: f32,
+    baseline_initialized: bool,
     low_amp_seconds: f32,
     in_apnea_episode: bool,
     cw_demod_lp_i: Biquad,
@@ -80,6 +89,8 @@ pub struct SleepFmcwProcessor {
     cw_rx_phase: f32,
     cw_clutter_i: f32,
     cw_clutter_q: f32,
+    cw_prev_i: f32,
+    cw_prev_q: f32,
 
     pub latest: SleepOutput,
 }
@@ -110,8 +121,10 @@ impl SleepFmcwProcessor {
             rx_ring: vec![0.0; SLEEP_FFT_SIZE],
             rx_pos: 0,
             rx_hop_accum: 0,
+            rx_total_samples: 0,
             clutter_iir: [Complex::new(0.0, 0.0); SLEEP_RANGE_BINS],
             clutter_initialized: false,
+            prev_z: [Complex::new(0.0, 0.0); SLEEP_RANGE_BINS],
             prev_mti: [Complex::new(0.0, 0.0); SLEEP_RANGE_BINS],
             bin_resp_energy: [0.0; SLEEP_RANGE_BINS],
             locked_bin: SLEEP_RANGE_BINS / 2,
@@ -119,11 +132,18 @@ impl SleepFmcwProcessor {
             axis_initialized: false,
             resp_hp: Biquad::highpass(sweep_rate_hz, 0.12, 0.707),
             resp_lp: Biquad::lowpass(sweep_rate_hz, 0.55, 0.707),
+            effort_lp_a: Biquad::lowpass(sweep_rate_hz, 0.65, 0.707),
+            effort_lp_b: Biquad::lowpass(sweep_rate_hz, 0.65, 0.707),
             resp_history: [0.0; RESP_BUFFER_LEN],
             resp_write: 0,
             resp_filled: 0,
+            effort_history: [0.0; 16],
+            effort_write: 0,
+            effort_filled: 0,
             sweep_rate_hz,
             baseline_resp_rms: 0.05,
+            baseline_effort_rms: 0.005,
+            baseline_initialized: false,
             low_amp_seconds: 0.0,
             in_apnea_episode: false,
             cw_demod_lp_i: Biquad::lowpass(fs, 15.0, 0.707),
@@ -131,6 +151,8 @@ impl SleepFmcwProcessor {
             cw_rx_phase: 0.0,
             cw_clutter_i: 0.0,
             cw_clutter_q: 0.0,
+            cw_prev_i: 0.0,
+            cw_prev_q: 0.0,
             latest: SleepOutput::default(),
         };
         proc.rebuild_sweep();
@@ -161,8 +183,20 @@ impl SleepFmcwProcessor {
             self.sweep_rate_hz = 1000.0 / self.sweep_ms;
             self.resp_hp = Biquad::highpass(self.sweep_rate_hz, 0.12, 0.707);
             self.resp_lp = Biquad::lowpass(self.sweep_rate_hz, 0.55, 0.707);
+            self.effort_lp_a = Biquad::lowpass(self.sweep_rate_hz, 0.65, 0.707);
+            self.effort_lp_b = Biquad::lowpass(self.sweep_rate_hz, 0.65, 0.707);
             self.cw_demod_lp_i = Biquad::lowpass(fs, 15.0, 0.707);
             self.cw_demod_lp_q = Biquad::lowpass(fs, 15.0, 0.707);
+            self.rx_total_samples = 0;
+            self.clutter_initialized = false;
+            self.axis_initialized = false;
+            self.baseline_initialized = false;
+            self.resp_filled = 0;
+            self.resp_write = 0;
+            self.effort_filled = 0;
+            self.effort_write = 0;
+            self.low_amp_seconds = 0.0;
+            self.in_apnea_episode = false;
             self.rebuild_sweep();
         }
     }
@@ -238,8 +272,18 @@ impl SleepFmcwProcessor {
                     self.cw_clutter_q = 0.985 * self.cw_clutter_q + 0.015 * q_mix;
                     let di = i_mix - self.cw_clutter_i;
                     let dq = q_mix - self.cw_clutter_q;
+                    let step_i = i_mix - self.cw_prev_i;
+                    let step_q = q_mix - self.cw_prev_q;
+                    self.cw_prev_i = i_mix;
+                    self.cw_prev_q = q_mix;
                     let phasor = Complex::new(di, dq);
-                    self.update_respiration_from_phasor(phasor, (di * di + dq * dq).sqrt(), SLEEP_MIN_M + 0.35);
+                    let step_phasor = Complex::new(step_i, step_q);
+                    self.update_respiration_from_phasor(
+                        phasor,
+                        step_phasor,
+                        (di * di + dq * dq).sqrt(),
+                        SLEEP_MIN_M + 0.35,
+                    );
                 }
             }
             return;
@@ -248,10 +292,13 @@ impl SleepFmcwProcessor {
         for &s in samples {
             self.rx_ring[self.rx_pos] = s;
             self.rx_pos = (self.rx_pos + 1) % SLEEP_FFT_SIZE;
+            self.rx_total_samples = self.rx_total_samples.saturating_add(1);
             self.rx_hop_accum += 1;
             if self.rx_hop_accum >= sweep_n {
                 self.rx_hop_accum = 0;
-                self.process_fmcw_frame(sweep_n);
+                if self.rx_total_samples >= SLEEP_FFT_SIZE {
+                    self.process_fmcw_frame(sweep_n);
+                }
             }
         }
     }
@@ -304,8 +351,9 @@ impl SleepFmcwProcessor {
 
         // Extract bedside range bins [0.30..1.20 m], phase-normalized to direct path, and apply MTI filter.
         let mut total_mti_energy = 0.0f32;
-        let mut best_bin = self.locked_bin;
+        let mut best_bin = self.locked_bin.min(SLEEP_RANGE_BINS - 1);
         let mut best_score = -1.0f32;
+        let mut step_bins = [Complex::new(0.0, 0.0); SLEEP_RANGE_BINS];
 
         for b in 0..SLEEP_RANGE_BINS {
             let d = SLEEP_MIN_M + (b as f32 + 0.5) / SLEEP_RANGE_BINS as f32 * (SLEEP_MAX_M - SLEEP_MIN_M);
@@ -315,6 +363,7 @@ impl SleepFmcwProcessor {
 
             if !self.clutter_initialized {
                 self.clutter_iir[b] = z;
+                self.prev_z[b] = z;
                 self.prev_mti[b] = Complex::new(0.0, 0.0);
                 continue;
             }
@@ -325,6 +374,10 @@ impl SleepFmcwProcessor {
             self.clutter_iir[b] = c_new;
 
             let mti = z - c_new;
+            let dz = z - self.prev_z[b];
+            self.prev_z[b] = z;
+            step_bins[b] = dz;
+
             let delta = mti - self.prev_mti[b];
             self.prev_mti[b] = mti;
 
@@ -351,26 +404,36 @@ impl SleepFmcwProcessor {
         let chest_d = SLEEP_MIN_M
             + (best_bin as f32 + 0.5) / SLEEP_RANGE_BINS as f32 * (SLEEP_MAX_M - SLEEP_MIN_M);
         let chest_phasor = self.prev_mti[best_bin];
-        self.update_respiration_from_phasor(chest_phasor, total_mti_energy / SLEEP_RANGE_BINS as f32, chest_d);
+        let chest_step = step_bins[best_bin];
+        self.update_respiration_from_phasor(
+            chest_phasor,
+            chest_step,
+            total_mti_energy / SLEEP_RANGE_BINS as f32,
+            chest_d,
+        );
     }
 
     fn update_respiration_from_phasor(
         &mut self,
         phasor: Complex<f32>,
+        step_phasor: Complex<f32>,
         broadband_mti: f32,
         chest_distance_m: f32,
     ) {
-        // Project MTI displacement vector onto dominant complex motion axis (Oja's rule)
+        // Project MTI displacement vector onto dominant complex motion axis (normalized Oja's rule)
         // so midpoint crossings do not cause 180-degree origin-flip frequency doubling.
         let p_mag = (phasor.re * phasor.re + phasor.im * phasor.im).sqrt();
         if !self.axis_initialized && p_mag > 1e-4 {
             self.motion_axis = Complex::new(phasor.re / p_mag, phasor.im / p_mag);
             self.axis_initialized = true;
-        } else {
-            let dot = self.motion_axis.re * phasor.re + self.motion_axis.im * phasor.im;
+        } else if p_mag > 1e-5 {
+            let ux = phasor.re / p_mag;
+            let uy = phasor.im / p_mag;
+            let dot_u = self.motion_axis.re * ux + self.motion_axis.im * uy;
+            let alpha = 0.06 * (p_mag / (p_mag + 0.01));
             let updated_axis = Complex::new(
-                0.985 * self.motion_axis.re + 0.05 * dot * phasor.re,
-                0.985 * self.motion_axis.im + 0.05 * dot * phasor.im,
+                (1.0 - alpha) * self.motion_axis.re + alpha * dot_u * ux,
+                (1.0 - alpha) * self.motion_axis.im + alpha * dot_u * uy,
             );
             let axis_norm = (updated_axis.re * updated_axis.re + updated_axis.im * updated_axis.im).sqrt();
             if axis_norm > 1e-6 {
@@ -381,30 +444,59 @@ impl SleepFmcwProcessor {
         let raw_disp = self.motion_axis.re * phasor.re + self.motion_axis.im * phasor.im;
         let filtered = self.resp_lp.process(self.resp_hp.process(raw_disp));
 
+        // 1st-difference respiration velocity passed through 4th-order 0.65 Hz lowpass cancels static
+        // reflectors and DC arc shift immediately on breath-hold while rejecting >1 Hz fan clutter.
+        let raw_vel = self.motion_axis.re * step_phasor.re + self.motion_axis.im * step_phasor.im;
+        let effort_filtered = self.effort_lp_b.process(self.effort_lp_a.process(raw_vel));
+
         self.resp_history[self.resp_write] = filtered;
         self.resp_write = (self.resp_write + 1) % RESP_BUFFER_LEN;
         self.resp_filled = (self.resp_filled + 1).min(RESP_BUFFER_LEN);
 
-        // Rolling respiration RMS over last 1 s (25 samples at 25 Hz) for prompt apnea onset detection.
+        self.effort_history[self.effort_write] = effort_filtered;
+        self.effort_write = (self.effort_write + 1) % self.effort_history.len();
+        self.effort_filled = (self.effort_filled + 1).min(self.effort_history.len());
+
         let win_len = self.resp_filled.min(25);
-        let mut sum_sq = 0.0f32;
+        let mut resp_sq = 0.0f32;
         for i in 0..win_len {
             let idx = (self.resp_write + RESP_BUFFER_LEN - 1 - i) % RESP_BUFFER_LEN;
             let v = self.resp_history[idx];
-            sum_sq += v * v;
+            resp_sq += v * v;
         }
-        let resp_rms = (sum_sq / win_len.max(1) as f32).sqrt();
+        let resp_rms = (resp_sq / win_len.max(1) as f32).sqrt();
 
-        // Gross body movement spike detection (> 5x rolling baseline respiration RMS).
+        let eff_len = self.effort_filled.max(1);
+        let mut eff_sq = 0.0f32;
+        for i in 0..eff_len {
+            let v = self.effort_history[i];
+            eff_sq += v * v;
+        }
+        let effort_rms = (eff_sq / eff_len as f32).sqrt();
+
+        // Gross body movement spike detection (> 5.5x rolling baseline respiration RMS).
         let movement_spike = broadband_mti > self.baseline_resp_rms * 5.5 && broadband_mti > 0.04;
 
-        if !movement_spike && resp_rms > self.baseline_resp_rms * 0.60 {
-            self.baseline_resp_rms = 0.992 * self.baseline_resp_rms + 0.008 * resp_rms;
+        if !self.baseline_initialized && self.resp_filled >= 75 {
+            self.baseline_resp_rms = resp_rms.max(1e-3);
+            self.baseline_effort_rms = effort_rms.max(1e-4);
+            self.baseline_initialized = true;
+        } else if self.baseline_initialized && !movement_spike {
+            if resp_rms > self.baseline_resp_rms * 0.60 {
+                self.baseline_resp_rms = 0.992 * self.baseline_resp_rms + 0.008 * resp_rms;
+            }
+            if effort_rms > self.baseline_effort_rms * 0.60 {
+                self.baseline_effort_rms = 0.992 * self.baseline_effort_rms + 0.008 * effort_rms;
+            }
         }
 
-        // Apnea/hypopnea flatline detector (> 10 seconds below 20% baseline without gross movement).
+        // Apnea/hypopnea flatline detector (> 10 seconds below 22% baseline effort without gross movement).
         let dt = 1.0 / self.sweep_rate_hz.max(1.0);
-        if !movement_spike && resp_rms < (self.baseline_resp_rms * 0.22).max(1e-4) && self.resp_filled >= 150 {
+        if self.baseline_initialized
+            && !movement_spike
+            && effort_rms < (self.baseline_effort_rms * 0.22).max(2e-5)
+            && self.resp_filled >= 150
+        {
             self.low_amp_seconds += dt;
             if self.low_amp_seconds >= 10.0 && !self.in_apnea_episode {
                 self.in_apnea_episode = true;
