@@ -1,0 +1,93 @@
+name: Build EchoSense Suite (ARM64 + 16KB Alignment)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK 36 & NDK r27
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018'
+
+      - name: Set up Rust (host + aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Run Rust DSP Unit Tests
+        working-directory: rust
+        run: cargo test --lib -- --nocapture
+
+      - name: Build libacoustic_core.so (arm64-v8a, 16KB aligned)
+        working-directory: rust
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: cargo ndk -t arm64-v8a -p 34 -o ../app/src/main/jniLibs build --release
+
+      - name: Verify 16 KB ELF Page Alignment on libacoustic_core.so
+        run: |
+          set -euo pipefail
+          SO_PATH="app/src/main/jniLibs/arm64-v8a/libacoustic_core.so"
+          test -f "$SO_PATH"
+          for align in $(readelf -lW "$SO_PATH" | awk '/LOAD/ {print $NF}'); do
+            DEC=$((align))
+            if [ "$DEC" -lt 16384 ] || [ $((DEC % 16384)) -ne 0 ]; then
+              echo "ERROR: $SO_PATH LOAD alignment $align is not 16 KB aligned!"
+              exit 1
+            fi
+          done
+
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Stage MediaPipe Hand Landmarker Model
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fsSL -o app/src/main/assets/hand_landmarker.task \
+            https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+          test -s app/src/main/assets/hand_landmarker.task
+
+      - name: Run Kotlin Unit Tests & Assemble Release APK
+        run: |
+          gradle testDebugUnitTest -PskipRustBuild=true --stacktrace
+          gradle assembleRelease -PskipRustBuild=true --stacktrace
+
+      - name: Verify 16 KB APK ZipAlign & All Bundled ARM64 .so Alignments
+        run: |
+          set -euo pipefail
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
+          ZIPALIGN=$(find "${ANDROID_HOME}/build-tools" -name "zipalign" | sort -V | tail -n 1)
+          "${ZIPALIGN}" -c -P 16 -v 4 "${APK_PATH}" | tail -n 15
+          rm -rf /tmp/apk_so && mkdir -p /tmp/apk_so
+          unzip -q -o "${APK_PATH}" "lib/arm64-v8a/*.so" -d /tmp/apk_so
+          for sofile in /tmp/apk_so/lib/arm64-v8a/*.so; do
+            for align in $(readelf -lW "$sofile" | awk '/LOAD/ {print $NF}'); do
+              DEC=$((align))
+              if [ "$DEC" -lt 16384 ] || [ $((DEC % 16384)) -ne 0 ]; then
+                echo "ERROR: $(basename "$sofile") has LOAD alignment $align (< 0x4000)!"
+                exit 1
+              fi
+            done
+          done

@@ -1,0 +1,27 @@
+[package]
+name = "acoustic_core"
+version = "0.1.0"
+edition = "2021"
+description = "EchoSense Suite real-time ultrasonic sonar, Doppler gesture, sleep FMCW, and accelerometer DSP engine"
+
+[lib]
+name = "acoustic_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rtrb = "0.3"
+rustfft = "6.2"
+jni = "0.21"
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+oboe = "0.6"
+ndk-context = "0.1"
+android_logger = "0.14"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"

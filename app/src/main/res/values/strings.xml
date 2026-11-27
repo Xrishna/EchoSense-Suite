@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">EchoSense Suite</string>
+    <string name="sonar_probe_title">Hardware Calibrator &amp; Live Sonar Probe</string>
+    <string name="notification_listener_label">EchoSense Media &amp; Alert Watcher</string>
+    <string name="accessibility_service_label">EchoSense Gesture Input Dispatcher</string>
+    <string name="accessibility_service_description">Optional fallback dispatcher for continuous seek double-taps and scroll gestures in video players that ignore standard media seeks.</string>
+</resources>

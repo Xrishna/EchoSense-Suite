@@ -1,0 +1,425 @@
+use crate::dsp::{generate_log_chirp, Biquad, SPEED_OF_SOUND_MPS};
+use rustfft::{num_complex::Complex, Fft, FftPlanner};
+use std::f32::consts::PI;
+use std::sync::Arc;
+
+pub const SLEEP_FFT_SIZE: usize = 4096;
+pub const SLEEP_MIN_M: f32 = 0.30;
+pub const SLEEP_MAX_M: f32 = 1.20;
+pub const SLEEP_RANGE_BINS: usize = 32;
+const RESP_BUFFER_LEN: usize = 400; // 16 s at 25 Hz sweep rate
+
+#[derive(Clone, Debug)]
+pub struct SleepOutput {
+    pub respiration_wave: f32,
+    pub bpm: f32,
+    pub apnea_alert: bool,
+    pub apnea_count: u32,
+    pub movement_spike: bool,
+    pub chest_distance_m: f32,
+}
+
+impl Default for SleepOutput {
+    fn default() -> Self {
+        Self {
+            respiration_wave: 0.0,
+            bpm: 0.0,
+            apnea_alert: false,
+            apnea_count: 0,
+            movement_spike: false,
+            chest_distance_m: 0.65,
+        }
+    }
+}
+
+pub struct SleepFmcwProcessor {
+    pub sample_rate: f32,
+    pub low_hz: f32,
+    pub high_hz: f32,
+    pub use_cw_mode: bool,
+    pub sweep_ms: f32,
+
+    sweep_waveform: Vec<f32>,
+    ref_conj_fft: Vec<Complex<f32>>,
+    band_mask: Vec<bool>,
+    fft_fwd: Arc<dyn Fft<f32>>,
+    fft_inv: Arc<dyn Fft<f32>>,
+    fft_buf: Vec<Complex<f32>>,
+
+    // TX state
+    tx_cursor: usize,
+    cw_phase: f32,
+
+    // RX framing
+    rx_ring: Vec<f32>,
+    rx_pos: usize,
+    rx_hop_accum: usize,
+
+    // 2-stage MTI clutter state across range bins
+    clutter_iir: [Complex<f32>; SLEEP_RANGE_BINS],
+    prev_mti: [Complex<f32>; SLEEP_RANGE_BINS],
+    bin_resp_energy: [f32; SLEEP_RANGE_BINS],
+    locked_bin: usize,
+    prev_phasor: Complex<f32>,
+
+    // Respiration bandpass (0.12 - 0.55 Hz at 25 Hz sweep rate) & metrics
+    resp_hp: Biquad,
+    resp_lp: Biquad,
+    resp_history: [f32; RESP_BUFFER_LEN],
+    resp_write: usize,
+    resp_filled: usize,
+
+    sweep_rate_hz: f32,
+    baseline_resp_rms: f32,
+    low_amp_seconds: f32,
+    in_apnea_episode: bool,
+    cw_demod_lp_i: Biquad,
+    cw_demod_lp_q: Biquad,
+    cw_rx_phase: f32,
+    cw_clutter_i: f32,
+    cw_clutter_q: f32,
+
+    pub latest: SleepOutput,
+}
+
+impl SleepFmcwProcessor {
+    pub fn new(sample_rate: f32) -> Self {
+        let mut planner = FftPlanner::<f32>::new();
+        let fft_fwd = planner.plan_fft_forward(SLEEP_FFT_SIZE);
+        let fft_inv = planner.plan_fft_inverse(SLEEP_FFT_SIZE);
+        let fs = sample_rate.max(8000.0);
+        let sweep_ms = 40.0;
+        let sweep_rate_hz = 1000.0 / sweep_ms;
+
+        let mut proc = Self {
+            sample_rate: fs,
+            low_hz: 18000.0,
+            high_hz: 20000.0,
+            use_cw_mode: false,
+            sweep_ms,
+            sweep_waveform: Vec::new(),
+            ref_conj_fft: vec![Complex::new(0.0, 0.0); SLEEP_FFT_SIZE],
+            band_mask: vec![false; SLEEP_FFT_SIZE],
+            fft_fwd,
+            fft_inv,
+            fft_buf: vec![Complex::new(0.0, 0.0); SLEEP_FFT_SIZE],
+            tx_cursor: 0,
+            cw_phase: 0.0,
+            rx_ring: vec![0.0; SLEEP_FFT_SIZE],
+            rx_pos: 0,
+            rx_hop_accum: 0,
+            clutter_iir: [Complex::new(0.0, 0.0); SLEEP_RANGE_BINS],
+            prev_mti: [Complex::new(0.0, 0.0); SLEEP_RANGE_BINS],
+            bin_resp_energy: [0.0; SLEEP_RANGE_BINS],
+            locked_bin: SLEEP_RANGE_BINS / 2,
+            prev_phasor: Complex::new(1.0, 0.0),
+            resp_hp: Biquad::highpass(sweep_rate_hz, 0.12, 0.707),
+            resp_lp: Biquad::lowpass(sweep_rate_hz, 0.55, 0.707),
+            resp_history: [0.0; RESP_BUFFER_LEN],
+            resp_write: 0,
+            resp_filled: 0,
+            sweep_rate_hz,
+            baseline_resp_rms: 0.05,
+            low_amp_seconds: 0.0,
+            in_apnea_episode: false,
+            cw_demod_lp_i: Biquad::lowpass(fs, 15.0, 0.707),
+            cw_demod_lp_q: Biquad::lowpass(fs, 15.0, 0.707),
+            cw_rx_phase: 0.0,
+            cw_clutter_i: 0.0,
+            cw_clutter_q: 0.0,
+            latest: SleepOutput::default(),
+        };
+        proc.rebuild_sweep();
+        proc
+    }
+
+    pub fn configure(&mut self, sample_rate: f32, low_hz: f32, high_hz: f32, use_cw_mode: bool, sweep_ms: f32) {
+        let mut rebuild = false;
+        let fs = sample_rate.max(8000.0);
+        let low = low_hz.clamp(14000.0, fs * 0.45);
+        let high = high_hz.clamp(low + 200.0, fs * 0.48);
+        let sweep = sweep_ms.clamp(25.0, 80.0);
+
+        if (self.sample_rate - fs).abs() > 0.5
+            || (self.low_hz - low).abs() > 0.5
+            || (self.high_hz - high).abs() > 0.5
+            || (self.sweep_ms - sweep).abs() > 0.1
+        {
+            rebuild = true;
+        }
+        self.sample_rate = fs;
+        self.low_hz = low;
+        self.high_hz = high;
+        self.use_cw_mode = use_cw_mode;
+        self.sweep_ms = sweep;
+
+        if rebuild {
+            self.sweep_rate_hz = 1000.0 / self.sweep_ms;
+            self.resp_hp = Biquad::highpass(self.sweep_rate_hz, 0.12, 0.707);
+            self.resp_lp = Biquad::lowpass(self.sweep_rate_hz, 0.55, 0.707);
+            self.cw_demod_lp_i = Biquad::lowpass(fs, 15.0, 0.707);
+            self.cw_demod_lp_q = Biquad::lowpass(fs, 15.0, 0.707);
+            self.rebuild_sweep();
+        }
+    }
+
+    fn sweep_len(&self) -> usize {
+        ((self.sample_rate * self.sweep_ms / 1000.0).round() as usize).clamp(512, SLEEP_FFT_SIZE / 2)
+    }
+
+    fn rebuild_sweep(&mut self) {
+        self.sweep_waveform = generate_log_chirp(self.sample_rate, self.low_hz, self.high_hz, self.sweep_ms);
+        let energy: f32 = self.sweep_waveform.iter().map(|&x| x * x).sum::<f32>().max(1e-6);
+        let inv_e = 1.0 / energy;
+
+        for c in &mut self.ref_conj_fft {
+            *c = Complex::new(0.0, 0.0);
+        }
+        for (i, &s) in self.sweep_waveform.iter().enumerate() {
+            if i < SLEEP_FFT_SIZE {
+                self.ref_conj_fft[i] = Complex::new(s, 0.0);
+            }
+        }
+        self.fft_fwd.process(&mut self.ref_conj_fft);
+
+        let bin_hz = self.sample_rate / SLEEP_FFT_SIZE as f32;
+        let lo = (self.low_hz - 400.0).max(500.0);
+        let hi = (self.high_hz + 400.0).min(self.sample_rate * 0.49);
+        for k in 0..SLEEP_FFT_SIZE {
+            let km = if k <= SLEEP_FFT_SIZE / 2 { k } else { SLEEP_FFT_SIZE - k };
+            let f = km as f32 * bin_hz;
+            self.band_mask[k] = f >= lo && f <= hi;
+            let c = self.ref_conj_fft[k];
+            self.ref_conj_fft[k] = Complex::new(c.re * inv_e, -c.im * inv_e);
+        }
+        self.tx_cursor = 0;
+    }
+
+    #[inline]
+    pub fn next_tx_sample(&mut self) -> f32 {
+        if self.use_cw_mode {
+            let dphi = 2.0 * PI * self.high_hz / self.sample_rate;
+            let s = self.cw_phase.sin();
+            self.cw_phase += dphi;
+            if self.cw_phase >= 2.0 * PI {
+                self.cw_phase -= 2.0 * PI;
+            }
+            s
+        } else {
+            if self.sweep_waveform.is_empty() {
+                return 0.0;
+            }
+            let s = self.sweep_waveform[self.tx_cursor];
+            self.tx_cursor = (self.tx_cursor + 1) % self.sweep_waveform.len();
+            s
+        }
+    }
+
+    pub fn push_rx_samples(&mut self, samples: &[f32]) {
+        let sweep_n = self.sweep_len();
+        if self.use_cw_mode {
+            let dphi = 2.0 * PI * self.high_hz / self.sample_rate;
+            for &s in samples {
+                let i_mix = self.cw_demod_lp_i.process(s * self.cw_rx_phase.cos() * 2.0);
+                let q_mix = self.cw_demod_lp_q.process(-s * self.cw_rx_phase.sin() * 2.0);
+                self.cw_rx_phase += dphi;
+                if self.cw_rx_phase >= 2.0 * PI {
+                    self.cw_rx_phase -= 2.0 * PI;
+                }
+                self.rx_hop_accum += 1;
+                if self.rx_hop_accum >= sweep_n {
+                    self.rx_hop_accum = 0;
+                    // MTI clutter removal on CW IQ baseband phasor.
+                    self.cw_clutter_i = 0.985 * self.cw_clutter_i + 0.015 * i_mix;
+                    self.cw_clutter_q = 0.985 * self.cw_clutter_q + 0.015 * q_mix;
+                    let di = i_mix - self.cw_clutter_i;
+                    let dq = q_mix - self.cw_clutter_q;
+                    let phasor = Complex::new(di, dq);
+                    self.update_respiration_from_phasor(phasor, (di * di + dq * dq).sqrt(), SLEEP_MIN_M + 0.35);
+                }
+            }
+            return;
+        }
+
+        for &s in samples {
+            self.rx_ring[self.rx_pos] = s;
+            self.rx_pos = (self.rx_pos + 1) % SLEEP_FFT_SIZE;
+            self.rx_hop_accum += 1;
+            if self.rx_hop_accum >= sweep_n {
+                self.rx_hop_accum = 0;
+                self.process_fmcw_frame(sweep_n);
+            }
+        }
+    }
+
+    fn process_fmcw_frame(&mut self, sweep_n: usize) {
+        let mut mean = 0.0f32;
+        for &v in &self.rx_ring {
+            mean += v;
+        }
+        mean /= SLEEP_FFT_SIZE as f32;
+
+        for i in 0..SLEEP_FFT_SIZE {
+            let idx = (self.rx_pos + i) % SLEEP_FFT_SIZE;
+            self.fft_buf[i] = Complex::new(self.rx_ring[idx] - mean, 0.0);
+        }
+        self.fft_fwd.process(&mut self.fft_buf);
+
+        for k in 0..SLEEP_FFT_SIZE {
+            if !self.band_mask[k] {
+                self.fft_buf[k] = Complex::new(0.0, 0.0);
+                continue;
+            }
+            let hilbert = if k == 0 || k == SLEEP_FFT_SIZE / 2 {
+                1.0
+            } else if k < SLEEP_FFT_SIZE / 2 {
+                2.0
+            } else {
+                0.0
+            };
+            let prod = self.fft_buf[k] * self.ref_conj_fft[k];
+            self.fft_buf[k] = Complex::new(prod.re * hilbert, prod.im * hilbert);
+        }
+        self.fft_inv.process(&mut self.fft_buf);
+
+        let inv_n = 1.0 / SLEEP_FFT_SIZE as f32;
+        // Locate direct-path peak inside [0..sweep_n) to phase-lock each sweep.
+        let mut direct_idx = 0usize;
+        let mut direct_mag = -1.0f32;
+        for i in 0..sweep_n {
+            let c = self.fft_buf[i];
+            let m = c.re * c.re + c.im * c.im;
+            if m > direct_mag {
+                direct_mag = m;
+                direct_idx = i;
+            }
+        }
+        let c_dir = self.fft_buf[direct_idx];
+        let dir_norm = (c_dir.re * c_dir.re + c_dir.im * c_dir.im).sqrt().max(1e-7);
+        let dir_conj_unit = Complex::new(c_dir.re / dir_norm, -c_dir.im / dir_norm);
+
+        // Extract bedside range bins [0.30..1.20 m], phase-normalized to direct path, and apply MTI filter.
+        let mut total_mti_energy = 0.0f32;
+        let mut best_bin = self.locked_bin;
+        let mut best_score = -1.0f32;
+
+        for b in 0..SLEEP_RANGE_BINS {
+            let d = SLEEP_MIN_M + (b as f32 + 0.5) / SLEEP_RANGE_BINS as f32 * (SLEEP_MAX_M - SLEEP_MIN_M);
+            let lag = (2.0 * d * self.sample_rate / SPEED_OF_SOUND_MPS).round() as usize;
+            let idx = (direct_idx + lag) % SLEEP_FFT_SIZE;
+            let z = self.fft_buf[idx] * inv_n * dir_conj_unit;
+
+            // Slow IIR static clutter background estimator (alpha = 0.02 -> ~2.0 s time constant).
+            let c_prev = self.clutter_iir[b];
+            let c_new = Complex::new(0.98 * c_prev.re + 0.02 * z.re, 0.98 * c_prev.im + 0.02 * z.im);
+            self.clutter_iir[b] = c_new;
+
+            let mti = z - c_new;
+            let delta = mti - self.prev_mti[b];
+            self.prev_mti[b] = mti;
+
+            let mti_mag = (mti.re * mti.re + mti.im * mti.im).sqrt();
+            let delta_mag = (delta.re * delta.re + delta.im * delta.im).sqrt();
+            total_mti_energy += delta_mag;
+
+            // Prefer bins with smooth respiration modulation over erratic high-freq fan jitter.
+            let smoothness = mti_mag / (delta_mag + 1e-4);
+            let score = mti_mag * smoothness.clamp(0.2, 3.0);
+            self.bin_resp_energy[b] = 0.94 * self.bin_resp_energy[b] + 0.06 * score;
+
+            if self.bin_resp_energy[b] > best_score {
+                best_score = self.bin_resp_energy[b];
+                best_bin = b;
+            }
+        }
+        self.locked_bin = best_bin;
+
+        let chest_d = SLEEP_MIN_M
+            + (best_bin as f32 + 0.5) / SLEEP_RANGE_BINS as f32 * (SLEEP_MAX_M - SLEEP_MIN_M);
+        let chest_phasor = self.prev_mti[best_bin];
+        self.update_respiration_from_phasor(chest_phasor, total_mti_energy / SLEEP_RANGE_BINS as f32, chest_d);
+    }
+
+    fn update_respiration_from_phasor(
+        &mut self,
+        phasor: Complex<f32>,
+        broadband_mti: f32,
+        chest_distance_m: f32,
+    ) {
+        // Phase difference from previous sweep via conjugate multiply -> avoids +-pi wrap jumps.
+        let p_norm = (phasor.re * phasor.re + phasor.im * phasor.im).sqrt().max(1e-7);
+        let p_unit = Complex::new(phasor.re / p_norm, phasor.im / p_norm);
+        let d_phasor = p_unit * Complex::new(self.prev_phasor.re, -self.prev_phasor.im);
+        self.prev_phasor = p_unit;
+
+        let delta_phi = d_phasor.im.atan2(d_phasor.re);
+        // Scale to physical displacement (mm) approx and pass through 0.12-0.55 Hz respiration bandpass.
+        let raw_disp = delta_phi * (p_norm / (p_norm + 0.01));
+        let filtered = self.resp_lp.process(self.resp_hp.process(raw_disp));
+
+        self.resp_history[self.resp_write] = filtered;
+        self.resp_write = (self.resp_write + 1) % RESP_BUFFER_LEN;
+        self.resp_filled = (self.resp_filled + 1).min(RESP_BUFFER_LEN);
+
+        // Rolling respiration RMS over last 4 s (100 samples at 25 Hz).
+        let win_len = self.resp_filled.min(100);
+        let mut sum_sq = 0.0f32;
+        for i in 0..win_len {
+            let idx = (self.resp_write + RESP_BUFFER_LEN - 1 - i) % RESP_BUFFER_LEN;
+            let v = self.resp_history[idx];
+            sum_sq += v * v;
+        }
+        let resp_rms = (sum_sq / win_len.max(1) as f32).sqrt();
+
+        // Gross body movement spike detection (> 5x rolling baseline respiration RMS).
+        let movement_spike = broadband_mti > self.baseline_resp_rms * 5.5 && broadband_mti > 0.04;
+
+        if !movement_spike && resp_rms > self.baseline_resp_rms * 0.25 {
+            self.baseline_resp_rms = 0.992 * self.baseline_resp_rms + 0.008 * resp_rms;
+        }
+
+        // Apnea/hypopnea flatline detector (> 10 seconds below 20% baseline without gross movement).
+        let dt = 1.0 / self.sweep_rate_hz.max(1.0);
+        if !movement_spike && resp_rms < (self.baseline_resp_rms * 0.22).max(1e-4) && self.resp_filled >= 150 {
+            self.low_amp_seconds += dt;
+            if self.low_amp_seconds >= 10.0 && !self.in_apnea_episode {
+                self.in_apnea_episode = true;
+                self.latest.apnea_count = self.latest.apnea_count.saturating_add(1);
+            }
+        } else {
+            self.low_amp_seconds = 0.0;
+            self.in_apnea_episode = false;
+        }
+
+        let bpm = self.estimate_bpm();
+
+        self.latest.respiration_wave = filtered;
+        self.latest.bpm = bpm;
+        self.latest.apnea_alert = self.in_apnea_episode;
+        self.latest.movement_spike = movement_spike;
+        self.latest.chest_distance_m = chest_distance_m;
+    }
+
+    fn estimate_bpm(&self) -> f32 {
+        let n = self.resp_filled.min(RESP_BUFFER_LEN);
+        if n < 75 {
+            return 0.0;
+        }
+        let mut crossings = 0u32;
+        let mut prev = 0.0f32;
+        for i in 0..n {
+            let idx = (self.resp_write + RESP_BUFFER_LEN - n + i) % RESP_BUFFER_LEN;
+            let cur = self.resp_history[idx];
+            if i > 0 && prev <= 0.0 && cur > 0.0 {
+                crossings += 1;
+            }
+            prev = cur;
+        }
+        let duration_min = (n as f32 / self.sweep_rate_hz.max(1.0)) / 60.0;
+        if duration_min <= 0.0 || crossings == 0 {
+            0.0
+        } else {
+            (crossings as f32 / duration_min).clamp(4.0, 45.0)
+        }
+    }
+}
