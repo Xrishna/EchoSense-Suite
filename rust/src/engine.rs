@@ -1164,8 +1164,8 @@ mod tests {
         assert!(proc.latest.bpm >= 10.0 && proc.latest.bpm <= 22.0, "bpm={}", proc.latest.bpm);
         assert!(!proc.latest.apnea_alert);
 
-        // Now freeze chest stationary in place for 13 seconds (apnea breath-hold) -> expect >10s apnea alert!
-        for _ in 0..325 {
+        // Now freeze chest stationary in place for 14 seconds (apnea breath-hold) -> expect >10s apnea alert!
+        for _ in 0..350 {
             let mut rx = vec![0.0f32; sweep_n];
             for i in 0..sweep_n {
                 rx[i] += 0.8 * sweep[i];

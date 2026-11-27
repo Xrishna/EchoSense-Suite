@@ -385,8 +385,8 @@ impl SleepFmcwProcessor {
         self.resp_write = (self.resp_write + 1) % RESP_BUFFER_LEN;
         self.resp_filled = (self.resp_filled + 1).min(RESP_BUFFER_LEN);
 
-        // Rolling respiration RMS over last 2 s (50 samples at 25 Hz) for prompt apnea onset detection.
-        let win_len = self.resp_filled.min(50);
+        // Rolling respiration RMS over last 1 s (25 samples at 25 Hz) for prompt apnea onset detection.
+        let win_len = self.resp_filled.min(25);
         let mut sum_sq = 0.0f32;
         for i in 0..win_len {
             let idx = (self.resp_write + RESP_BUFFER_LEN - 1 - i) % RESP_BUFFER_LEN;
@@ -398,7 +398,7 @@ impl SleepFmcwProcessor {
         // Gross body movement spike detection (> 5x rolling baseline respiration RMS).
         let movement_spike = broadband_mti > self.baseline_resp_rms * 5.5 && broadband_mti > 0.04;
 
-        if !movement_spike && resp_rms > self.baseline_resp_rms * 0.45 {
+        if !movement_spike && resp_rms > self.baseline_resp_rms * 0.60 {
             self.baseline_resp_rms = 0.992 * self.baseline_resp_rms + 0.008 * resp_rms;
         }
 
