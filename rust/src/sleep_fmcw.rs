@@ -57,10 +57,12 @@ pub struct SleepFmcwProcessor {
 
     // 2-stage MTI clutter state across range bins
     clutter_iir: [Complex<f32>; SLEEP_RANGE_BINS],
+    clutter_initialized: bool,
     prev_mti: [Complex<f32>; SLEEP_RANGE_BINS],
     bin_resp_energy: [f32; SLEEP_RANGE_BINS],
     locked_bin: usize,
     motion_axis: Complex<f32>,
+    axis_initialized: bool,
 
     // Respiration bandpass (0.12 - 0.55 Hz at 25 Hz sweep rate) & metrics
     resp_hp: Biquad,
@@ -109,10 +111,12 @@ impl SleepFmcwProcessor {
             rx_pos: 0,
             rx_hop_accum: 0,
             clutter_iir: [Complex::new(0.0, 0.0); SLEEP_RANGE_BINS],
+            clutter_initialized: false,
             prev_mti: [Complex::new(0.0, 0.0); SLEEP_RANGE_BINS],
             bin_resp_energy: [0.0; SLEEP_RANGE_BINS],
             locked_bin: SLEEP_RANGE_BINS / 2,
-            motion_axis: Complex::new(1.0, 0.0),
+            motion_axis: Complex::new(0.0, 1.0),
+            axis_initialized: false,
             resp_hp: Biquad::highpass(sweep_rate_hz, 0.12, 0.707),
             resp_lp: Biquad::lowpass(sweep_rate_hz, 0.55, 0.707),
             resp_history: [0.0; RESP_BUFFER_LEN],
@@ -309,6 +313,12 @@ impl SleepFmcwProcessor {
             let idx = (direct_idx + lag) % SLEEP_FFT_SIZE;
             let z = self.fft_buf[idx] * inv_n * dir_conj_unit;
 
+            if !self.clutter_initialized {
+                self.clutter_iir[b] = z;
+                self.prev_mti[b] = Complex::new(0.0, 0.0);
+                continue;
+            }
+
             // Slow IIR static clutter background estimator (alpha = 0.02 -> ~2.0 s time constant).
             let c_prev = self.clutter_iir[b];
             let c_new = Complex::new(0.98 * c_prev.re + 0.02 * z.re, 0.98 * c_prev.im + 0.02 * z.im);
@@ -332,6 +342,10 @@ impl SleepFmcwProcessor {
                 best_bin = b;
             }
         }
+        if !self.clutter_initialized {
+            self.clutter_initialized = true;
+            return;
+        }
         self.locked_bin = best_bin;
 
         let chest_d = SLEEP_MIN_M
@@ -348,14 +362,20 @@ impl SleepFmcwProcessor {
     ) {
         // Project MTI displacement vector onto dominant complex motion axis (Oja's rule)
         // so midpoint crossings do not cause 180-degree origin-flip frequency doubling.
-        let dot = self.motion_axis.re * phasor.re + self.motion_axis.im * phasor.im;
-        let updated_axis = Complex::new(
-            0.985 * self.motion_axis.re + 0.05 * dot * phasor.re,
-            0.985 * self.motion_axis.im + 0.05 * dot * phasor.im,
-        );
-        let axis_norm = (updated_axis.re * updated_axis.re + updated_axis.im * updated_axis.im).sqrt();
-        if axis_norm > 1e-6 {
-            self.motion_axis = Complex::new(updated_axis.re / axis_norm, updated_axis.im / axis_norm);
+        let p_mag = (phasor.re * phasor.re + phasor.im * phasor.im).sqrt();
+        if !self.axis_initialized && p_mag > 1e-4 {
+            self.motion_axis = Complex::new(phasor.re / p_mag, phasor.im / p_mag);
+            self.axis_initialized = true;
+        } else {
+            let dot = self.motion_axis.re * phasor.re + self.motion_axis.im * phasor.im;
+            let updated_axis = Complex::new(
+                0.985 * self.motion_axis.re + 0.05 * dot * phasor.re,
+                0.985 * self.motion_axis.im + 0.05 * dot * phasor.im,
+            );
+            let axis_norm = (updated_axis.re * updated_axis.re + updated_axis.im * updated_axis.im).sqrt();
+            if axis_norm > 1e-6 {
+                self.motion_axis = Complex::new(updated_axis.re / axis_norm, updated_axis.im / axis_norm);
+            }
         }
 
         let raw_disp = self.motion_axis.re * phasor.re + self.motion_axis.im * phasor.im;
@@ -405,25 +425,64 @@ impl SleepFmcwProcessor {
     }
 
     fn estimate_bpm(&self) -> f32 {
-        let n = self.resp_filled.min(RESP_BUFFER_LEN);
-        if n < 75 {
+        let win_len = self.resp_filled.min(300); // latest 12 s at 25 Hz
+        if win_len < 100 {
             return 0.0;
         }
-        let mut crossings = 0u32;
-        let mut prev = 0.0f32;
-        for i in 0..n {
-            let idx = (self.resp_write + RESP_BUFFER_LEN - n + i) % RESP_BUFFER_LEN;
-            let cur = self.resp_history[idx];
-            if i > 0 && prev <= 0.0 && cur > 0.0 {
-                crossings += 1;
+
+        let mut window = [0.0f32; 300];
+        let mut mean = 0.0f32;
+        for i in 0..win_len {
+            let idx = (self.resp_write + RESP_BUFFER_LEN - win_len + i) % RESP_BUFFER_LEN;
+            let v = self.resp_history[idx];
+            window[i] = v;
+            mean += v;
+        }
+        mean /= win_len as f32;
+        for v in &mut window[..win_len] {
+            *v -= mean;
+        }
+
+        let lag_min = ((60.0 * self.sweep_rate_hz / 40.0).round() as usize).max(10);
+        let lag_max = ((60.0 * self.sweep_rate_hz / 6.0).round() as usize).min(win_len * 2 / 3);
+        if lag_max <= lag_min + 2 {
+            return 0.0;
+        }
+
+        let mut corr = [0.0f32; 300];
+        let mut max_corr = 0.0f32;
+        for lag in lag_min..=lag_max {
+            let mut num = 0.0f32;
+            let mut den_a = 0.0f32;
+            let mut den_b = 0.0f32;
+            let count = win_len - lag;
+            for i in 0..count {
+                let a = window[i];
+                let b = window[i + lag];
+                num += a * b;
+                den_a += a * a;
+                den_b += b * b;
             }
-            prev = cur;
+            let denom = (den_a * den_b).sqrt();
+            let c = if denom > 1e-10 { num / denom } else { 0.0 };
+            corr[lag] = c;
+            if c > max_corr {
+                max_corr = c;
+            }
         }
-        let duration_min = (n as f32 / self.sweep_rate_hz.max(1.0)) / 60.0;
-        if duration_min <= 0.0 || crossings == 0 {
-            0.0
-        } else {
-            (crossings as f32 / duration_min).clamp(4.0, 45.0)
+
+        if max_corr < 0.25 {
+            return 0.0;
         }
+
+        // Select the shortest-lag local maximum achieving >= 80% of global correlation peak to prevent 2T subharmonics.
+        let thresh = max_corr * 0.80;
+        for lag in (lag_min + 1)..lag_max {
+            if corr[lag] >= thresh && corr[lag] >= corr[lag - 1] && corr[lag] >= corr[lag + 1] {
+                let exact_lag = crate::dsp::parabolic_peak_index(&corr[..=lag_max], lag);
+                return (60.0 * self.sweep_rate_hz / exact_lag.max(1.0)).clamp(4.0, 45.0);
+            }
+        }
+        0.0
     }
 }
