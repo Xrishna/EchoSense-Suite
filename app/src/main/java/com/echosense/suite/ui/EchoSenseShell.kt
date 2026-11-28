@@ -44,17 +44,18 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.echosense.suite.ui.components.TelemetryPill
-import com.echosense.suite.ui.components.ZincCard
+import com.echosense.suite.ui.accel.AccelLabScreen
+import com.echosense.suite.ui.accel.AccelLabViewModel
 import com.echosense.suite.ui.gestures.AirGesturesScreen
 import com.echosense.suite.ui.gestures.AirGesturesViewModel
 import com.echosense.suite.ui.slam.RoomSlamScreen
 import com.echosense.suite.ui.slam.RoomSlamViewModel
+import com.echosense.suite.ui.sleep.SleepMonitorScreen
+import com.echosense.suite.ui.sleep.SleepMonitorViewModel
 import com.echosense.suite.ui.sonar.SonarProbeScreen
 import com.echosense.suite.ui.sonar.SonarViewModel
 import com.echosense.suite.ui.tv.TvHubScreen
 import com.echosense.suite.ui.tv.TvHubViewModel
-import com.echosense.suite.ui.theme.AmberAccent
 import com.echosense.suite.ui.theme.CyanAccent
 import com.echosense.suite.ui.theme.ZincBorder
 import com.echosense.suite.ui.theme.ZincCanvas
@@ -89,7 +90,7 @@ enum class EchoWorkspace(
         title = "Contactless Sleep Monitor",
         shortLabel = "Sleep",
         icon = Icons.Rounded.Bedtime,
-        phaseLabel = "Phase 5",
+        phaseLabel = "Phase 5 · Live",
         summary = "Bedside 18–20 kHz FMCW MTI respiration monitor, apnea pause detector (>10 s), and Room DB sleep history.",
     ),
     AIR_GESTURES(
@@ -110,7 +111,7 @@ enum class EchoWorkspace(
         title = "Accelerometer Vibration & Acoustic Lab",
         shortLabel = "Accel Lab",
         icon = Icons.Rounded.GraphicEq,
-        phaseLabel = "Phase 5",
+        phaseLabel = "Phase 5 · Live",
         summary = "High-rate 10–200 Hz vibration FFT analyzer and 16x–40x slowed-speech accelerometer WAV reconstruction.",
     ),
 }
@@ -119,8 +120,10 @@ enum class EchoWorkspace(
 fun EchoSenseShell(
     sonarViewModel: SonarViewModel,
     roomSlamViewModel: RoomSlamViewModel,
+    sleepMonitorViewModel: SleepMonitorViewModel,
     airGesturesViewModel: AirGesturesViewModel,
     tvHubViewModel: TvHubViewModel,
+    accelLabViewModel: AccelLabViewModel,
 ) {
     var selectedWorkspace by rememberSaveable { mutableStateOf(EchoWorkspace.SONAR_PROBE) }
 
@@ -237,50 +240,12 @@ fun EchoSenseShell(
                 when (selectedWorkspace) {
                     EchoWorkspace.SONAR_PROBE -> SonarProbeScreen(viewModel = sonarViewModel)
                     EchoWorkspace.ROOM_SLAM -> RoomSlamScreen(viewModel = roomSlamViewModel)
+                    EchoWorkspace.SLEEP_MONITOR -> SleepMonitorScreen(viewModel = sleepMonitorViewModel)
                     EchoWorkspace.AIR_GESTURES -> AirGesturesScreen(viewModel = airGesturesViewModel)
                     EchoWorkspace.TV_HUB -> TvHubScreen(viewModel = tvHubViewModel)
-                    else -> PlannedWorkspacePane(workspace = selectedWorkspace)
+                    EchoWorkspace.ACCEL_LAB -> AccelLabScreen(viewModel = accelLabViewModel)
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun PlannedWorkspacePane(workspace: EchoWorkspace) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        ZincCard(modifier = Modifier.width(560.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Icon(
-                    imageVector = workspace.icon,
-                    contentDescription = null,
-                    tint = AmberAccent,
-                )
-                Text(
-                    text = workspace.title,
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = ZincTextPrimary,
-                )
-            }
-            Spacer(modifier = Modifier.height(12.dp))
-            TelemetryPill(
-                label = "Scheduled in ${workspace.phaseLabel} · Native Rust DSP Ready",
-                accent = AmberAccent,
-            )
-            Spacer(modifier = Modifier.height(14.dp))
-            Text(
-                text = workspace.summary,
-                style = MaterialTheme.typography.bodyMedium,
-                color = ZincTextSecondary,
-            )
         }
     }
 }

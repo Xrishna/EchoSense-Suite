@@ -7,8 +7,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import com.echosense.suite.ui.EchoSenseShell
+import com.echosense.suite.ui.accel.AccelLabViewModel
 import com.echosense.suite.ui.gestures.AirGesturesViewModel
 import com.echosense.suite.ui.slam.RoomSlamViewModel
+import com.echosense.suite.ui.sleep.SleepMonitorViewModel
 import com.echosense.suite.ui.sonar.SonarViewModel
 import com.echosense.suite.ui.theme.EchoSenseTheme
 import com.echosense.suite.ui.tv.TvHubViewModel
@@ -16,8 +18,10 @@ import com.echosense.suite.ui.tv.TvHubViewModel
 class MainActivity : ComponentActivity() {
     private val sonarViewModel: SonarViewModel by viewModels()
     private val roomSlamViewModel: RoomSlamViewModel by viewModels()
+    private val sleepMonitorViewModel: SleepMonitorViewModel by viewModels()
     private val airGesturesViewModel: AirGesturesViewModel by viewModels()
     private val tvHubViewModel: TvHubViewModel by viewModels()
+    private val accelLabViewModel: AccelLabViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -30,8 +34,10 @@ class MainActivity : ComponentActivity() {
                 EchoSenseShell(
                     sonarViewModel = sonarViewModel,
                     roomSlamViewModel = roomSlamViewModel,
+                    sleepMonitorViewModel = sleepMonitorViewModel,
                     airGesturesViewModel = airGesturesViewModel,
                     tvHubViewModel = tvHubViewModel,
+                    accelLabViewModel = accelLabViewModel,
                 )
             }
         }
