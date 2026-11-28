@@ -260,10 +260,10 @@ fun EchoSenseShell(
     }
 
     val sonarState by sonarViewModel.uiState.collectAsStateWithLifecycle()
-    val gestureSvcState by airGesturesViewModel.serviceState.collectAsStateWithLifecycle()
-    val blockedEdgeSide = remember(sonarState.telemetry, gestureSvcState.dopplerTelemetry) {
+    val gestureUiState by airGesturesViewModel.uiState.collectAsStateWithLifecycle()
+    val blockedEdgeSide = remember(sonarState.telemetry, gestureUiState.serviceState.dopplerTelemetry) {
         val leftProxy = sonarState.telemetry.topReflectors.firstOrNull()?.distanceMeters ?: 9.9f
-        val dopplerRightProxy = if (gestureSvcState.dopplerTelemetry.dopplerRightEnergy > 0.85f) 0.10f else 9.9f
+        val dopplerRightProxy = if (gestureUiState.serviceState.dopplerTelemetry.dopplerRightEnergy > 0.85f) 0.10f else 9.9f
         detectBlockedEdge(leftProxy, dopplerRightProxy)
     }
 
