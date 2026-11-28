@@ -18,10 +18,17 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK 36 & NDK r27
+      - name: Set up Android SDK 37 / 36 & NDK r27
         uses: android-actions/setup-android@v3
         with:
-          packages: 'platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018'
+          packages: 'platforms;android-37.0 platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018'
+
+      - name: Link Android 37 Platform Directory if Needed
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          if [ -d "$SDK_DIR/platforms/android-37.0" ] && [ ! -e "$SDK_DIR/platforms/android-37" ]; then
+            ln -s "$SDK_DIR/platforms/android-37.0" "$SDK_DIR/platforms/android-37"
+          fi
 
       - name: Set up Rust (host + aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable

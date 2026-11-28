@@ -10,7 +10,7 @@ plugins {
 
 android {
     namespace = "com.echosense.suite"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.echosense.suite"
