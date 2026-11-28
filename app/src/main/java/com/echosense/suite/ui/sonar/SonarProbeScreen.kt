@@ -73,6 +73,7 @@ import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
@@ -81,7 +82,12 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.echosense.suite.android16.MidAirZoomLoupeOverlay
 import com.echosense.suite.nativebridge.AcousticCoreBridge
 import com.echosense.suite.nativebridge.ReflectorPeak
 import com.echosense.suite.ui.components.MetricTile
@@ -161,81 +167,184 @@ fun SonarProbeScreen(viewModel: SonarViewModel) {
                 NativeLibraryWarningBanner(errorText = state.nativeError)
             }
 
-            if (isWideLandscape) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1.38f)
-                            .fillMaxHeight()
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        TelemetryStrip(state)
-                        EchoEnvelopeCard(state)
-                        PdpWaterfallCard(
-                            state = state,
-                            onTogglePause = viewModel::toggleWaterfallPause,
-                            onClear = viewModel::clearWaterfall,
-                        )
-                    }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Workspace1Tab.entries.forEach { tab ->
+                    FilterChip(
+                        selected = state.activeTab == tab,
+                        onClick = { viewModel.selectTab(tab) },
+                        label = { Text(tab.label) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = CyanAccent.copy(alpha = 0.18f),
+                            selectedLabelColor = CyanAccent,
+                        ),
+                    )
+                }
+            }
 
+            when (state.activeTab) {
+                Workspace1Tab.CERTIAPT_SPECTROGRAMS -> {
                     Column(
                         modifier = Modifier
-                            .weight(1.0f)
-                            .fillMaxHeight()
+                            .weight(1f)
+                            .fillMaxWidth()
                             .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        SonarBandControlsCard(
+                        CertiAptAndSpectrogramsPanel(
                             state = state,
-                            onSelectPreset = viewModel::selectBandPreset,
-                            onBandChanged = viewModel::updateChirpBand,
-                            onClutterChanged = viewModel::updateClutterThreshold,
-                            onEchoGainChanged = viewModel::updateEchoGain,
-                            onOutputGainChanged = viewModel::updateOutputGain,
-                        )
-                        UltrasonicCalibratorCard(
-                            state = state,
-                            onRunCalibration = viewModel::runCalibrationSweep,
-                            onCancelCalibration = viewModel::cancelCalibration,
-                            onApplyProfile = viewModel::applyCalibratedRecommendations,
+                            onToggleStealth = viewModel::toggleCertiAptStealth,
+                            onRunCertiApt = viewModel::runCertiApt3sCalibration,
+                            onToggleDeepRoomPulse = viewModel::setDeepRoomPulseMode,
+                            onTempChanged = viewModel::updateAmbientTemp,
+                            onToggleZoomLoupe = viewModel::toggleZoomLoupe,
                         )
                     }
                 }
-            } else {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    TelemetryStrip(state)
-                    EchoEnvelopeCard(state)
-                    PdpWaterfallCard(
-                        state = state,
-                        onTogglePause = viewModel::toggleWaterfallPause,
-                        onClear = viewModel::clearWaterfall,
-                    )
-                    SonarBandControlsCard(
-                        state = state,
-                        onSelectPreset = viewModel::selectBandPreset,
-                        onBandChanged = viewModel::updateChirpBand,
-                        onClutterChanged = viewModel::updateClutterThreshold,
-                        onEchoGainChanged = viewModel::updateEchoGain,
-                        onOutputGainChanged = viewModel::updateOutputGain,
-                    )
-                    UltrasonicCalibratorCard(
-                        state = state,
-                        onRunCalibration = viewModel::runCalibrationSweep,
-                        onCancelCalibration = viewModel::cancelCalibration,
-                        onApplyProfile = viewModel::applyCalibratedRecommendations,
-                    )
+                Workspace1Tab.ACOUSTICS_TRUTH -> {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        HardwareTruthAndStudioPanel(
+                            state = state,
+                            onRunHwDiagnostic = viewModel::runFullHardwareTruthDiagnostic,
+                            onRequestShizuku = viewModel::requestShizukuOrBind,
+                            onPostLiveUpdate = viewModel::postSampleLiveUpdate,
+                            onOpenPromoSettings = viewModel::openAndroid16PromotionSettings,
+                            onToggleMiniPill = viewModel::toggleMiniPill,
+                            onToggleHaptics = viewModel::toggleHaptics,
+                            onRunSweep = viewModel::runDriverOrRoomSweep,
+                            onToggleEq = viewModel::updateEqEnabled,
+                            onEqBandChange = viewModel::updateEqBand,
+                            onDialogueBoostChange = viewModel::updateDialogueBoost,
+                            onAutoEq = viewModel::applyAutoEqFromRoomCurve,
+                            onToggleCrossfeed = viewModel::toggleCrossfeed,
+                            onToggleAutoDuck = viewModel::toggleAutoDuck,
+                            onSelectMaskingKind = viewModel::setMaskingKind,
+                            onToggleMaskingPlay = viewModel::toggleMaskingNoisePlayback,
+                            onExportWav = viewModel::exportRoomIrWav,
+                        )
+                    }
+                }
+                Workspace1Tab.LIVE_SONAR -> {
+                    if (isWideLandscape) {
+                        var loupeX by remember { mutableFloatStateOf(0.35f) }
+                        var loupeY by remember { mutableFloatStateOf(0.5f) }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1.38f)
+                                    .fillMaxHeight()
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                TelemetryStrip(state)
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .pointerInput(state.zoomLoupeEnabled) {
+                                            if (state.zoomLoupeEnabled) {
+                                                detectDragGestures { change, _ ->
+                                                    change.consume()
+                                                    loupeX = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                                    loupeY = (change.position.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                                }
+                                            }
+                                        }
+                                        .pointerInput(state.zoomLoupeEnabled) {
+                                            if (state.zoomLoupeEnabled) {
+                                                detectTapGestures { offset ->
+                                                    loupeX = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                                    loupeY = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                                                }
+                                            }
+                                        },
+                                ) {
+                                    EchoEnvelopeCard(state)
+                                    val binIdx = (loupeX * (state.telemetry.echoEnvelope.size - 1))
+                                        .toInt()
+                                        .coerceIn(0, (state.telemetry.echoEnvelope.size - 1).coerceAtLeast(0))
+                                    val distM = loupeX * 4.0f
+                                    val ampVal = state.telemetry.echoEnvelope.getOrElse(binIdx) { 0f }
+                                    MidAirZoomLoupeOverlay(
+                                        normalizedX = loupeX,
+                                        normalizedY = loupeY,
+                                        label = "${"%.2f".format(distM)} m",
+                                        valueText = "${(ampVal * 100).toInt()}%",
+                                        visible = state.zoomLoupeEnabled,
+                                        modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
+                                    )
+                                }
+                                PdpWaterfallCard(
+                                    state = state,
+                                    onTogglePause = viewModel::toggleWaterfallPause,
+                                    onClear = viewModel::clearWaterfall,
+                                )
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .weight(1.0f)
+                                    .fillMaxHeight()
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                SonarBandControlsCard(
+                                    state = state,
+                                    onSelectPreset = viewModel::selectBandPreset,
+                                    onBandChanged = viewModel::updateChirpBand,
+                                    onClutterChanged = viewModel::updateClutterThreshold,
+                                    onEchoGainChanged = viewModel::updateEchoGain,
+                                    onOutputGainChanged = viewModel::updateOutputGain,
+                                )
+                                UltrasonicCalibratorCard(
+                                    state = state,
+                                    onRunCalibration = viewModel::runCalibrationSweep,
+                                    onCancelCalibration = viewModel::cancelCalibration,
+                                    onApplyProfile = viewModel::applyCalibratedRecommendations,
+                                )
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            TelemetryStrip(state)
+                            EchoEnvelopeCard(state)
+                            PdpWaterfallCard(
+                                state = state,
+                                onTogglePause = viewModel::toggleWaterfallPause,
+                                onClear = viewModel::clearWaterfall,
+                            )
+                            SonarBandControlsCard(
+                                state = state,
+                                onSelectPreset = viewModel::selectBandPreset,
+                                onBandChanged = viewModel::updateChirpBand,
+                                onClutterChanged = viewModel::updateClutterThreshold,
+                                onEchoGainChanged = viewModel::updateEchoGain,
+                                onOutputGainChanged = viewModel::updateOutputGain,
+                            )
+                            UltrasonicCalibratorCard(
+                                state = state,
+                                onRunCalibration = viewModel::runCalibrationSweep,
+                                onCancelCalibration = viewModel::cancelCalibration,
+                                onApplyProfile = viewModel::applyCalibratedRecommendations,
+                            )
+                        }
+                    }
                 }
             }
         }

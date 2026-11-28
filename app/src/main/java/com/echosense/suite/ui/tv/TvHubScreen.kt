@@ -21,14 +21,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowLeft
-import androidx.compose.material.icons.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -37,10 +41,6 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tv
-import androidx.compose.material.icons.rounded.Undo
-import androidx.compose.material.icons.rounded.VolumeDown
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -719,7 +719,7 @@ private fun RemoteControlPadCard(state: TvHubSnapshot, viewModel: TvHubViewModel
                     viewModel.sendKey(TvKeyCodes.DPAD_UP, "DPAD_UP")
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    RemoteKeyButton("LEFT", Icons.Rounded.KeyboardArrowLeft, enabled) {
+                    RemoteKeyButton("LEFT", Icons.AutoMirrored.Rounded.KeyboardArrowLeft, enabled) {
                         viewModel.sendKey(TvKeyCodes.DPAD_LEFT, "DPAD_LEFT")
                     }
                     Button(
@@ -730,7 +730,7 @@ private fun RemoteControlPadCard(state: TvHubSnapshot, viewModel: TvHubViewModel
                     ) {
                         Text("OK", style = MaterialTheme.typography.titleMedium)
                     }
-                    RemoteKeyButton("RIGHT", Icons.Rounded.KeyboardArrowRight, enabled) {
+                    RemoteKeyButton("RIGHT", Icons.AutoMirrored.Rounded.KeyboardArrowRight, enabled) {
                         viewModel.sendKey(TvKeyCodes.DPAD_RIGHT, "DPAD_RIGHT")
                     }
                 }
@@ -745,7 +745,7 @@ private fun RemoteControlPadCard(state: TvHubSnapshot, viewModel: TvHubViewModel
                 modifier = Modifier.weight(1f),
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    RemoteTextKeyButton("Back", Icons.Rounded.Undo, enabled, Modifier.weight(1f)) {
+                    RemoteTextKeyButton("Back", Icons.AutoMirrored.Rounded.Undo, enabled, Modifier.weight(1f)) {
                         viewModel.sendKey(TvKeyCodes.BACK, "BACK")
                     }
                     RemoteTextKeyButton("Home", Icons.Rounded.Home, enabled, Modifier.weight(1f)) {
@@ -764,13 +764,13 @@ private fun RemoteControlPadCard(state: TvHubSnapshot, viewModel: TvHubViewModel
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    RemoteTextKeyButton("Vol -", Icons.Rounded.VolumeDown, enabled, Modifier.weight(1f)) {
+                    RemoteTextKeyButton("Vol -", Icons.AutoMirrored.Rounded.VolumeDown, enabled, Modifier.weight(1f)) {
                         viewModel.sendKey(TvKeyCodes.VOLUME_DOWN, "VOL -")
                     }
-                    RemoteTextKeyButton("Mute", Icons.Rounded.VolumeOff, enabled, Modifier.weight(1f)) {
+                    RemoteTextKeyButton("Mute", Icons.AutoMirrored.Rounded.VolumeOff, enabled, Modifier.weight(1f)) {
                         viewModel.sendKey(TvKeyCodes.VOLUME_MUTE, "MUTE")
                     }
-                    RemoteTextKeyButton("Vol +", Icons.Rounded.VolumeUp, enabled, Modifier.weight(1f)) {
+                    RemoteTextKeyButton("Vol +", Icons.AutoMirrored.Rounded.VolumeUp, enabled, Modifier.weight(1f)) {
                         viewModel.sendKey(TvKeyCodes.VOLUME_UP, "VOL +")
                     }
                 }

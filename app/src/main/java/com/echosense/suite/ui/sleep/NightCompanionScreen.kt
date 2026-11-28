@@ -8,7 +8,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -26,13 +25,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Brightness2
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.NightsStay
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Timeline
-import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -48,9 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -62,10 +58,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.echosense.suite.data.SleepSessionEntity
-import com.echosense.suite.sleep.MovementMarker
-import com.echosense.suite.sleep.SleepEpoch
-import com.echosense.suite.sleep.SleepStage
+import com.echosense.suite.data.NightSessionEntity
+import com.echosense.suite.sleep.NightEventKind
+import com.echosense.suite.sleep.NightMotionEvent
 import com.echosense.suite.ui.components.MetricTile
 import com.echosense.suite.ui.components.TelemetryPill
 import com.echosense.suite.ui.components.ZincCard
@@ -75,7 +70,6 @@ import com.echosense.suite.ui.theme.EmeraldAccent
 import com.echosense.suite.ui.theme.RoseAlert
 import com.echosense.suite.ui.theme.ZincBorder
 import com.echosense.suite.ui.theme.ZincCanvas
-import com.echosense.suite.ui.theme.ZincSurface
 import com.echosense.suite.ui.theme.ZincSurfaceElevated
 import com.echosense.suite.ui.theme.ZincTextPrimary
 import com.echosense.suite.ui.theme.ZincTextSecondary
@@ -85,7 +79,7 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun SleepMonitorScreen(viewModel: SleepMonitorViewModel) {
+fun NightCompanionScreen(viewModel: NightCompanionViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -93,7 +87,6 @@ fun SleepMonitorScreen(viewModel: SleepMonitorViewModel) {
         viewModel.onPermissionChanged(granted)
     }
 
-    // Ultra-dim night-safe opacity filter for bedside OLED / dark room comfort.
     val surfaceAlpha = if (state.nightDimmerEnabled) 0.52f else 1.0f
 
     BoxWithConstraints(
@@ -124,24 +117,24 @@ fun SleepMonitorScreen(viewModel: SleepMonitorViewModel) {
                         .fillMaxHeight(),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    SleepHeaderCard(
+                    NightHeaderCard(
                         state = state,
                         onRequestPermission = { permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                         onToggleMonitoring = viewModel::toggleMonitoring,
                         onSelectCw = viewModel::setCwMode,
                         onToggleDimmer = viewModel::toggleNightDimmer,
-                        onSimulateCycle = viewModel::runSimulatedSleepCycle,
+                        onSimulateCycle = viewModel::runSimulatedNightWindow,
                     )
-                    SleepMetricsRow(state = state)
-                    RespirationWaveCard(
-                        waveSamples = state.waveSamples,
-                        apneaAlert = state.apneaAlert,
+                    NightMetricsRow(state = state)
+                    MotionAndDbStripCard(
+                        motionHistory = state.motionEnergyHistory,
+                        dbHistory = state.dbHistory,
+                        motionSpike = state.grossMotionSpike,
                         modifier = Modifier.weight(1f),
                     )
-                    LiveHypnogramCard(
-                        epochs = state.epochs,
-                        movements = state.movements,
-                        durationSeconds = state.liveSummary.durationSeconds.coerceAtLeast(30),
+                    EventTimelineCard(
+                        events = state.timelineEvents,
+                        durationSeconds = state.summary.durationSeconds.coerceAtLeast(30),
                     )
                 }
 
@@ -152,8 +145,8 @@ fun SleepMonitorScreen(viewModel: SleepMonitorViewModel) {
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    MorningSummaryCard(session = state.selectedSession)
-                    SleepHistoryListCard(
+                    WindowSummaryCard(session = state.selectedSession)
+                    NightHistoryListCard(
                         sessions = state.savedSessions,
                         selectedId = state.selectedSession?.id,
                         onSelect = viewModel::selectSession,
@@ -169,29 +162,29 @@ fun SleepMonitorScreen(viewModel: SleepMonitorViewModel) {
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                SleepHeaderCard(
+                NightHeaderCard(
                     state = state,
                     onRequestPermission = { permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                     onToggleMonitoring = viewModel::toggleMonitoring,
                     onSelectCw = viewModel::setCwMode,
                     onToggleDimmer = viewModel::toggleNightDimmer,
-                    onSimulateCycle = viewModel::runSimulatedSleepCycle,
+                    onSimulateCycle = viewModel::runSimulatedNightWindow,
                 )
-                SleepMetricsRow(state = state)
-                RespirationWaveCard(
-                    waveSamples = state.waveSamples,
-                    apneaAlert = state.apneaAlert,
+                NightMetricsRow(state = state)
+                MotionAndDbStripCard(
+                    motionHistory = state.motionEnergyHistory,
+                    dbHistory = state.dbHistory,
+                    motionSpike = state.grossMotionSpike,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(220.dp),
                 )
-                LiveHypnogramCard(
-                    epochs = state.epochs,
-                    movements = state.movements,
-                    durationSeconds = state.liveSummary.durationSeconds.coerceAtLeast(30),
+                EventTimelineCard(
+                    events = state.timelineEvents,
+                    durationSeconds = state.summary.durationSeconds.coerceAtLeast(30),
                 )
-                MorningSummaryCard(session = state.selectedSession)
-                SleepHistoryListCard(
+                WindowSummaryCard(session = state.selectedSession)
+                NightHistoryListCard(
                     sessions = state.savedSessions,
                     selectedId = state.selectedSession?.id,
                     onSelect = viewModel::selectSession,
@@ -204,8 +197,8 @@ fun SleepMonitorScreen(viewModel: SleepMonitorViewModel) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SleepHeaderCard(
-    state: SleepMonitorUiState,
+private fun NightHeaderCard(
+    state: NightCompanionUiState,
     onRequestPermission: () -> Unit,
     onToggleMonitoring: () -> Unit,
     onSelectCw: (Boolean) -> Unit,
@@ -220,7 +213,7 @@ private fun SleepHeaderCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Contactless Bedside Sleep Monitor",
+                    text = "Non-Vital Night Motion, Ambient dB & Ergonomics",
                     style = MaterialTheme.typography.headlineMedium,
                     color = ZincTextPrimary,
                 )
@@ -232,31 +225,10 @@ private fun SleepHeaderCard(
                 )
             }
             TelemetryPill(
-                label = if (state.isMonitoring) "SLEEP FGS · LIVE" else "STANDBY",
-                accent = if (state.isMonitoring) EmeraldAccent else AmberAccent,
+                label = if (state.isMonitoring) "NIGHT FGS · 0 VITALS" else "STANDBY · 0 VITALS",
+                accent = if (state.isMonitoring) EmeraldAccent else CyanAccent,
                 active = state.isMonitoring,
             )
-        }
-
-        if (state.apneaAlert) {
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(RoseAlert.copy(alpha = 0.16f))
-                    .border(1.dp, RoseAlert.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = RoseAlert)
-                Text(
-                    text = "APNEA / HYPOPNEA PAUSE ALERT (> 10 s flatline detected · MTI effort <22%)",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = RoseAlert,
-                )
-            }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
@@ -285,7 +257,7 @@ private fun SleepHeaderCard(
                         modifier = Modifier.size(18.dp),
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (state.isMonitoring) "Stop & Save Session" else "Start Overnight Monitor")
+                    Text(if (state.isMonitoring) "Stop & Save Window" else "Start Night Motion Log")
                 }
             }
 
@@ -301,7 +273,7 @@ private fun SleepHeaderCard(
             FilterChip(
                 selected = state.useCwMode,
                 onClick = { onSelectCw(true) },
-                label = { Text("20 kHz CW Tone") },
+                label = { Text("20 kHz CW") },
                 colors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = ZincSurfaceElevated,
                     selectedLabelColor = CyanAccent,
@@ -320,53 +292,54 @@ private fun SleepHeaderCard(
             OutlinedButton(onClick = onSimulateCycle, shape = RoundedCornerShape(10.dp)) {
                 Icon(Icons.Rounded.Timeline, contentDescription = null, modifier = Modifier.size(17.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Simulate 6m Cycle")
+                Text("Simulate 6m Window")
             }
         }
     }
 }
 
 @Composable
-private fun SleepMetricsRow(state: SleepMonitorUiState) {
+private fun NightMetricsRow(state: NightCompanionUiState) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         MetricTile(
-            label = "Respiration",
-            value = if (state.liveBpm > 1f) String.format(Locale.US, "%.1f BPM", state.liveBpm) else "-- BPM",
-            subtitle = "Rolling MTI autocorr",
-            accent = EmeraldAccent,
-            modifier = Modifier.weight(1f),
-        )
-        MetricTile(
-            label = "Stage Est.",
-            value = state.currentStage.label,
-            subtitle = "30 s epoch variability",
-            accent = stageColor(state.currentStage),
-            modifier = Modifier.weight(1f),
-        )
-        MetricTile(
-            label = "Apnea / Toss",
-            value = "${state.apneaCount} / ${state.movements.size}",
-            subtitle = if (state.movementSpike) "Movement spike!" else "Pauses / Turn events",
-            accent = if (state.apneaAlert || state.movementSpike) RoseAlert else AmberAccent,
-            modifier = Modifier.weight(1f),
-        )
-        MetricTile(
-            label = "Chest Range",
-            value = String.format(Locale.US, "%.2f m", state.chestDistanceM),
-            subtitle = "MTI locked range bin",
+            label = "Ambient dB",
+            value = String.format(Locale.US, "%.1f dB", state.ambientDbSpl),
+            subtitle = "Audible 120–4.5k Hz",
             accent = CyanAccent,
+            modifier = Modifier.weight(1f),
+        )
+        MetricTile(
+            label = "Gross Motion",
+            value = "${state.summary.grossMotionCount}",
+            subtitle = if (state.grossMotionSpike) "Movement burst!" else "Range ${String.format(Locale.US, "%.2fm", state.nearestMotionDistanceM)}",
+            accent = if (state.grossMotionSpike) RoseAlert else EmeraldAccent,
+            modifier = Modifier.weight(1f),
+        )
+        MetricTile(
+            label = "Sound Bursts",
+            value = "${state.summary.nocturnalBurstCount}",
+            subtitle = "Snore/Cough/Bruxism",
+            accent = AmberAccent,
+            modifier = Modifier.weight(1f),
+        )
+        MetricTile(
+            label = "Window Sync",
+            value = "${state.summary.sleepWindowConsistencyPct.toInt()}%",
+            subtitle = "Quiet ${state.summary.quietMinutesPct.toInt()}%",
+            accent = EmeraldAccent,
             modifier = Modifier.weight(1f),
         )
     }
 }
 
 @Composable
-private fun RespirationWaveCard(
-    waveSamples: List<Float>,
-    apneaAlert: Boolean,
+private fun MotionAndDbStripCard(
+    motionHistory: List<Float>,
+    dbHistory: List<Float>,
+    motionSpike: Boolean,
     modifier: Modifier = Modifier,
 ) {
     ZincCard(modifier = modifier) {
@@ -376,14 +349,14 @@ private fun RespirationWaveCard(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = "Live Chest Displacement Wave (0.12–0.55 Hz)",
+                text = "Gross Motion MTI Energy (Emerald) & Ambient dB SPL (Cyan)",
                 style = MaterialTheme.typography.titleMedium,
                 color = ZincTextPrimary,
             )
             Text(
-                text = if (apneaAlert) "PAUSE >10s" else "25 Hz Sweep Envelope",
+                text = if (motionSpike) "MOTION SPIKE" else "NON-VITAL STREAM",
                 style = MaterialTheme.typography.labelMedium,
-                color = if (apneaAlert) RoseAlert else EmeraldAccent,
+                color = if (motionSpike) RoseAlert else EmeraldAccent,
             )
         }
         Spacer(modifier = Modifier.height(8.dp))
@@ -395,20 +368,28 @@ private fun RespirationWaveCard(
                 .background(ZincCanvas)
                 .border(1.dp, ZincBorder, RoundedCornerShape(8.dp)),
         ) {
-            val midY = size.height * 0.5f
-            drawLine(ZincBorder, Offset(0f, midY), Offset(size.width, midY), strokeWidth = 1f)
-            if (waveSamples.size >= 2) {
-                val maxAmp = waveSamples.maxOf { kotlin.math.abs(it) }.coerceAtLeast(0.02f)
-                val path = Path()
-                waveSamples.forEachIndexed { idx, v ->
-                    val x = (idx.toFloat() / (waveSamples.size - 1).coerceAtLeast(1)) * size.width
-                    val norm = (v / maxAmp).coerceIn(-1f, 1f)
-                    val y = midY - norm * (size.height * 0.42f)
-                    if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            if (dbHistory.size >= 2) {
+                val dbPath = Path()
+                dbHistory.forEachIndexed { idx, db ->
+                    val x = (idx.toFloat() / (dbHistory.size - 1).coerceAtLeast(1)) * size.width
+                    val normDb = ((db - 22f) / 70f).coerceIn(0f, 1f)
+                    val y = size.height - normDb * (size.height * 0.85f) - 6f
+                    if (idx == 0) dbPath.moveTo(x, y) else dbPath.lineTo(x, y)
+                }
+                drawPath(dbPath, CyanAccent.copy(alpha = 0.75f), style = Stroke(width = 2.0f, cap = StrokeCap.Round))
+            }
+            if (motionHistory.size >= 2) {
+                val maxE = motionHistory.maxOrNull()?.coerceAtLeast(0.08f) ?: 0.2f
+                val mPath = Path()
+                motionHistory.forEachIndexed { idx, e ->
+                    val x = (idx.toFloat() / (motionHistory.size - 1).coerceAtLeast(1)) * size.width
+                    val normE = (e / maxE).coerceIn(0f, 1f)
+                    val y = size.height - normE * (size.height * 0.85f) - 6f
+                    if (idx == 0) mPath.moveTo(x, y) else mPath.lineTo(x, y)
                 }
                 drawPath(
-                    path = path,
-                    color = if (apneaAlert) RoseAlert else EmeraldAccent,
+                    mPath,
+                    if (motionSpike) RoseAlert else EmeraldAccent,
                     style = Stroke(width = 2.6f, cap = StrokeCap.Round),
                 )
             }
@@ -417,9 +398,8 @@ private fun RespirationWaveCard(
 }
 
 @Composable
-private fun LiveHypnogramCard(
-    epochs: List<SleepEpoch>,
-    movements: List<MovementMarker>,
+private fun EventTimelineCard(
+    events: List<NightMotionEvent>,
     durationSeconds: Int,
 ) {
     ZincCard {
@@ -428,30 +408,52 @@ private fun LiveHypnogramCard(
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
-                text = "Toss-and-Turn Timeline & Sleep Stages",
+                text = "Non-Vital Event Timeline (Motion & Acoustic Bursts)",
                 style = MaterialTheme.typography.titleSmall,
                 color = ZincTextPrimary,
             )
             Text(
-                text = "${epochs.size} epochs · ${movements.size} tosses",
+                text = "${events.size} events",
                 style = MaterialTheme.typography.labelMedium,
                 color = AmberAccent,
             )
         }
         Spacer(modifier = Modifier.height(8.dp))
-        HypnogramCanvas(
-            epochs = epochs,
-            movements = movements,
+        NightTimelineCanvas(
+            events = events,
             durationSeconds = durationSeconds,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(92.dp),
+                .height(64.dp),
         )
     }
 }
 
 @Composable
-private fun MorningSummaryCard(session: SleepSessionEntity?) {
+private fun NightTimelineCanvas(
+    events: List<NightMotionEvent>,
+    durationSeconds: Int,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(ZincCanvas)
+            .border(1.dp, ZincBorder, RoundedCornerShape(8.dp)),
+    ) {
+        val total = durationSeconds.coerceAtLeast(30).toFloat()
+        val midY = size.height * 0.5f
+        drawLine(ZincBorder, Offset(0f, midY), Offset(size.width, midY), strokeWidth = 1.5f)
+        events.forEach { ev ->
+            val x = ((ev.offsetSeconds / total).coerceIn(0f, 1f)) * size.width
+            val col = if (ev.kind == NightEventKind.ACOUSTIC_BURST) AmberAccent else EmeraldAccent
+            drawLine(col, Offset(x, 8f), Offset(x, size.height - 8f), strokeWidth = 4f, cap = StrokeCap.Round)
+        }
+    }
+}
+
+@Composable
+private fun WindowSummaryCard(session: NightSessionEntity?) {
     ZincCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -459,101 +461,71 @@ private fun MorningSummaryCard(session: SleepSessionEntity?) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Rounded.Bedtime, contentDescription = null, tint = CyanAccent)
+                Icon(Icons.Rounded.NightsStay, contentDescription = null, tint = CyanAccent)
                 Text(
-                    text = "Morning Sleep Summary",
+                    text = "Night Window Summary",
                     style = MaterialTheme.typography.titleMedium,
                     color = ZincTextPrimary,
                 )
             }
             session?.let {
-                TelemetryPill(label = "${it.sleepEfficiencyPct.toInt()}% Efficiency", accent = EmeraldAccent)
+                TelemetryPill(label = "${it.consistencyScorePct.toInt()}% Consistent", accent = EmeraldAccent)
             }
         }
         Spacer(modifier = Modifier.height(8.dp))
         if (session == null) {
             Text(
-                text = "Run an overnight session or tap 'Simulate 6m Cycle' to inspect morning stage breakdown & Room DB persistence.",
+                text = "Run a night window or tap 'Simulate 6m Window' to log non-vital room motion & dB bursts to Room DB.",
                 style = MaterialTheme.typography.bodySmall,
                 color = ZincTextTertiary,
             )
         } else {
-            val epochs = session.decodeEpochs()
-            val moves = session.decodeMovements()
+            val evs = session.decodeEvents()
             Text(
                 text = String.format(
                     Locale.US,
-                    "%s · %dm %02ds · Avg %.1f BPM · %d apneas · %d turns",
+                    "%s · %dm %02ds · Mean %.1f dB (Peak %.1f dB) · %d motions · %d bursts",
                     session.acousticModeLabel,
                     session.durationSeconds / 60,
                     session.durationSeconds % 60,
-                    session.avgBpm,
-                    session.apneaCount,
-                    session.tossAndTurnCount,
+                    session.meanAmbientDbSpl,
+                    session.peakAmbientDbSpl,
+                    session.grossMotionCount,
+                    session.nocturnalBurstCount,
                 ),
                 style = MaterialTheme.typography.bodySmall,
                 color = ZincTextSecondary,
             )
             Spacer(modifier = Modifier.height(8.dp))
-            HypnogramCanvas(
-                epochs = epochs,
-                movements = moves,
+            NightTimelineCanvas(
+                events = evs,
                 durationSeconds = session.durationSeconds.coerceAtLeast(30),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(96.dp),
+                    .height(64.dp),
             )
-            Spacer(modifier = Modifier.height(8.dp))
-            StageBreakdownBar(session)
         }
     }
 }
 
 @Composable
-private fun StageBreakdownBar(session: SleepSessionEntity) {
-    val total = (session.awakeSeconds + session.lightSeconds + session.deepSeconds + session.remSeconds).coerceAtLeast(1)
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(10.dp)
-                .clip(RoundedCornerShape(5.dp)),
-        ) {
-            if (session.deepSeconds > 0) Box(Modifier.weight(session.deepSeconds.toFloat()).fillMaxHeight().background(CyanAccent))
-            if (session.remSeconds > 0) Box(Modifier.weight(session.remSeconds.toFloat()).fillMaxHeight().background(EmeraldAccent))
-            if (session.lightSeconds > 0) Box(Modifier.weight(session.lightSeconds.toFloat()).fillMaxHeight().background(ZincTextSecondary))
-            if (session.awakeSeconds > 0) Box(Modifier.weight(session.awakeSeconds.toFloat()).fillMaxHeight().background(AmberAccent))
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Text("Deep ${(session.deepSeconds * 100 / total)}%", style = MaterialTheme.typography.labelSmall, color = CyanAccent)
-            Text("REM ${(session.remSeconds * 100 / total)}%", style = MaterialTheme.typography.labelSmall, color = EmeraldAccent)
-            Text("Light ${(session.lightSeconds * 100 / total)}%", style = MaterialTheme.typography.labelSmall, color = ZincTextSecondary)
-            Text("Awake ${(session.awakeSeconds * 100 / total)}%", style = MaterialTheme.typography.labelSmall, color = AmberAccent)
-        }
-    }
-}
-
-@Composable
-private fun SleepHistoryListCard(
-    sessions: List<SleepSessionEntity>,
+private fun NightHistoryListCard(
+    sessions: List<NightSessionEntity>,
     selectedId: Long?,
-    onSelect: (SleepSessionEntity) -> Unit,
-    onDelete: (SleepSessionEntity) -> Unit,
+    onSelect: (NightSessionEntity) -> Unit,
+    onDelete: (NightSessionEntity) -> Unit,
 ) {
     val fmt = SimpleDateFormat("MMM dd HH:mm", Locale.US)
     ZincCard {
         Text(
-            text = "Room DB Session History (${sessions.size})",
+            text = "Room DB Night Activity Log (${sessions.size})",
             style = MaterialTheme.typography.titleMedium,
             color = ZincTextPrimary,
         )
         Spacer(modifier = Modifier.height(8.dp))
         if (sessions.isEmpty()) {
             Text(
-                text = "No stored sessions yet.",
+                text = "No stored windows yet.",
                 style = MaterialTheme.typography.bodySmall,
                 color = ZincTextTertiary,
             )
@@ -581,74 +553,23 @@ private fun SleepHistoryListCard(
                             Text(
                                 text = String.format(
                                     Locale.US,
-                                    "%dm%02ds · Eff %.0f%% · %.1f BPM · %d apneas",
+                                    "%dm%02ds · %.1f dB · %d motions · %d bursts",
                                     s.durationSeconds / 60,
                                     s.durationSeconds % 60,
-                                    s.sleepEfficiencyPct,
-                                    s.avgBpm,
-                                    s.apneaCount,
+                                    s.meanAmbientDbSpl,
+                                    s.grossMotionCount,
+                                    s.nocturnalBurstCount,
                                 ),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = ZincTextSecondary,
                             )
                         }
                         IconButton(onClick = { onDelete(s) }) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete session", tint = ZincTextTertiary)
+                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete window", tint = ZincTextTertiary)
                         }
                     }
                 }
             }
         }
     }
-}
-
-@Composable
-private fun HypnogramCanvas(
-    epochs: List<SleepEpoch>,
-    movements: List<MovementMarker>,
-    durationSeconds: Int,
-    modifier: Modifier = Modifier,
-) {
-    Canvas(
-        modifier = modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(ZincCanvas)
-            .border(1.dp, ZincBorder, RoundedCornerShape(8.dp)),
-    ) {
-        val totalSec = durationSeconds.coerceAtLeast(30).toFloat()
-        val bandH = (size.height - 16f) / 4f
-        if (epochs.isNotEmpty()) {
-            val epochW = (size.width / epochs.size.toFloat()).coerceAtLeast(3f)
-            epochs.forEachIndexed { idx, ep ->
-                val row = when (ep.stage) {
-                    SleepStage.AWAKE -> 0
-                    SleepStage.REM -> 1
-                    SleepStage.LIGHT -> 2
-                    SleepStage.DEEP -> 3
-                }
-                val x = idx * epochW
-                val y = row * bandH + 4f
-                drawRoundRect(
-                    color = stageColor(ep.stage),
-                    topLeft = Offset(x, y),
-                    size = Size((epochW - 1.5f).coerceAtLeast(2f), (bandH - 4f).coerceAtLeast(4f)),
-                    cornerRadius = CornerRadius(3f, 3f),
-                )
-            }
-        }
-        // Bottom toss-and-turn tick bar
-        val baseY = size.height - 8f
-        drawLine(ZincBorder, Offset(0f, baseY), Offset(size.width, baseY), strokeWidth = 1.5f)
-        movements.forEach { m ->
-            val mx = ((m.offsetSeconds / totalSec).coerceIn(0f, 1f)) * size.width
-            drawLine(RoseAlert, Offset(mx, baseY - 6f), Offset(mx, baseY + 4f), strokeWidth = 3f)
-        }
-    }
-}
-
-private fun stageColor(stage: SleepStage): Color = when (stage) {
-    SleepStage.AWAKE -> AmberAccent
-    SleepStage.REM -> EmeraldAccent
-    SleepStage.LIGHT -> ZincTextSecondary
-    SleepStage.DEEP -> CyanAccent
 }

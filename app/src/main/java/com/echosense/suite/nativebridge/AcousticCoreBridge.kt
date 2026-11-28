@@ -6,7 +6,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 enum class EngineMode(val code: Int) {
     CHIRP_SONAR(0),
     DUAL_DOPPLER(1),
-    SLEEP_FMCW(2),
+    NIGHT_MOTION(2),
     ACCEL_LAB(3);
 
     companion object {
@@ -59,12 +59,12 @@ data class TelemetrySnapshot(
     val dopplerLowerBandRms: Float = 0f,
     val dopplerLeftEnergy: Float = 0f,
     val dopplerRightEnergy: Float = 0f,
-    val sleepRespirationWave: Float = 0f,
-    val sleepBpm: Float = 0f,
-    val sleepApneaAlert: Boolean = false,
-    val sleepApneaCount: Int = 0,
-    val sleepMovementSpike: Boolean = false,
-    val sleepChestDistanceM: Float = 0.65f,
+    val nightMotionEnergy: Float = 0f,
+    val nightMotionSpike: Boolean = false,
+    val nightAmbientDbSpl: Float = 32f,
+    val nightBurstCount: Int = 0,
+    val nightMotionCount: Int = 0,
+    val nightMotionDistanceM: Float = 1.0f,
     val accelSampleRateHz: Float = 400f,
     val accelPeakFreqHz: Float = 0f,
     val accelRmsMps2: Float = 0f,
@@ -85,12 +85,62 @@ data class TelemetrySnapshot(
         get() = if (isExclusiveSharing) "Exclusive" else "Shared"
 }
 
+data class Workspace1LabSnapshot(
+    val rt60Sec: Float = 0f,
+    val c50Db: Float = 0f,
+    val c80Db: Float = 0f,
+    val decayR2: Float = 0f,
+    val hum50HzDb: Float = -120f,
+    val hum60HzDb: Float = -120f,
+    val humDetected: Boolean = false,
+    val coilWhineHz: Float = 0f,
+    val coilWhineSnrDb: Float = 0f,
+    val coilWhineDetected: Boolean = false,
+    val howlNotchHz: Float = 0f,
+    val howlNotchProminenceDb: Float = 0f,
+    val pitchHz: Float = 0f,
+    val pitchConfidence: Float = 0f,
+    val certiAptRolloffHz: Float = 20_000f,
+    val ambientNoiseDbfs: Float = -60f,
+    val micDriftDb: Float = 0f,
+    val wassersteinEps: Float = 0f,
+    val psiGap: Float = 0f,
+    val certifiedLowerBound: Float = 0.92f,
+    val certiAptActive: Boolean = false,
+    val certiAptProgress: Float = 0f,
+    val driverThdRattle: Float = 0f,
+    val sweepActive: Boolean = false,
+    val frcBandDb: FloatArray = FloatArray(AcousticCoreBridge.FRC_BANDS),
+    val driverBandDb: FloatArray = FloatArray(AcousticCoreBridge.FRC_BANDS),
+    val deeproomSpec28x5: FloatArray = FloatArray(AcousticCoreBridge.DEEPROOM_SPEC_LEN),
+    val elfSpec12x48: FloatArray = FloatArray(AcousticCoreBridge.ELF_SPEC_LEN),
+)
+
+data class HardwareCapabilitiesProbe(
+    val rate48kOk: Boolean = true,
+    val rate96kOk: Boolean = false,
+    val rate192kOk: Boolean = false,
+    val exclusiveInOk: Boolean = false,
+    val exclusiveOutOk: Boolean = false,
+    val stereoMicInputOk: Boolean = false,
+    val aaudioActive: Boolean = false,
+    val framesPerBurst: Int = 192,
+    val defaultRateHz: Int = 48_000,
+)
+
 object AcousticCoreBridge {
     const val TELEMETRY_BUFFER_SIZE = 600
     const val PDP_BINS = 200
     const val TRACE_48K_LEN = 1120
     const val CALIBRATION_STEP_COUNT = 13
     const val VIBRATION_SPECTRUM_BINS = 128
+    const val FRC_BANDS = 64
+    const val DEEPROOM_BINS = 28
+    const val DEEPROOM_FRAMES = 5
+    const val DEEPROOM_SPEC_LEN = DEEPROOM_BINS * DEEPROOM_FRAMES
+    const val ELF_SPEC_ROWS = 12
+    const val ELF_SPEC_COLS = 48
+    const val ELF_SPEC_LEN = ELF_SPEC_ROWS * ELF_SPEC_COLS
 
     private const val ENVELOPE_OFFSET = 42
     private const val PDP_OFFSET = 242
@@ -168,15 +218,126 @@ object AcousticCoreBridge {
         }
     }
 
-    fun configureSleep(
+    fun configureNightMotion(
         lowHz: Float = 18_000f,
         highHz: Float = 20_000f,
         useCwMode: Boolean = false,
         sweepMs: Float = 40f,
     ) {
         if (isAvailable()) {
-            nativeConfigureSleep(lowHz, highHz, useCwMode, sweepMs)
+            nativeConfigureNightMotion(lowHz, highHz, useCwMode, sweepMs)
         }
+    }
+
+    fun configureChirpEnv(useDeepRoomPulse: Boolean, ambientTempC: Float) {
+        if (isAvailable()) {
+            nativeConfigureChirpEnv(useDeepRoomPulse, ambientTempC)
+        }
+    }
+
+    fun startCertiAptSweep(stealth20Pct: Boolean): Boolean {
+        if (!isAvailable()) return false
+        return nativeStartCertiAptSweep(stealth20Pct)
+    }
+
+    fun stopCertiAptSweep() {
+        if (isAvailable()) nativeStopCertiAptSweep()
+    }
+
+    fun startAcousticSweep(
+        channelTarget: Int = 0,
+        lowHz: Float = 40f,
+        highHz: Float = 20_000f,
+        durationMs: Float = 1200f,
+    ): Boolean {
+        if (!isAvailable()) return false
+        return nativeStartAcousticSweep(channelTarget, lowHz, highHz, durationMs)
+    }
+
+    fun probeHardwareCapabilities(): HardwareCapabilitiesProbe {
+        if (!isAvailable()) return HardwareCapabilitiesProbe()
+        val out = IntArray(9)
+        val count = nativeProbeHardwareCapabilities(out)
+        if (count < 9) return HardwareCapabilitiesProbe()
+        return HardwareCapabilitiesProbe(
+            rate48kOk = out[0] > 0,
+            rate96kOk = out[1] > 0,
+            rate192kOk = out[2] > 0,
+            exclusiveInOk = out[3] > 0,
+            exclusiveOutOk = out[4] > 0,
+            stereoMicInputOk = out[5] > 0,
+            aaudioActive = out[6] > 0,
+            framesPerBurst = out[7].coerceAtLeast(32),
+            defaultRateHz = out[8].coerceAtLeast(8000),
+        )
+    }
+
+    fun pollWorkspace1Lab(
+        scalars: FloatArray = FloatArray(24),
+        frcDb: FloatArray = FloatArray(FRC_BANDS),
+        driverDb: FloatArray = FloatArray(FRC_BANDS),
+        deeproom: FloatArray = FloatArray(DEEPROOM_SPEC_LEN),
+        elfSpec: FloatArray = FloatArray(ELF_SPEC_LEN),
+    ): Workspace1LabSnapshot? {
+        if (!isAvailable()) return null
+        val n = nativePollWorkspace1Lab(scalars, frcDb, driverDb, deeproom, elfSpec)
+        if (n <= 0) return null
+        return decodeWorkspace1LabSnapshot(scalars, frcDb, driverDb, deeproom, elfSpec)
+    }
+
+    fun decodeWorkspace1LabSnapshot(
+        scalars: FloatArray,
+        frcDb: FloatArray,
+        driverDb: FloatArray,
+        deeproom: FloatArray,
+        elfSpec: FloatArray,
+    ): Workspace1LabSnapshot {
+        require(scalars.size >= 24)
+        return Workspace1LabSnapshot(
+            rt60Sec = scalars[0],
+            c50Db = scalars[1],
+            c80Db = scalars[2],
+            decayR2 = scalars[3],
+            hum50HzDb = scalars[4],
+            hum60HzDb = scalars[5],
+            humDetected = scalars[6] > 0.5f,
+            coilWhineHz = scalars[7],
+            coilWhineSnrDb = scalars[8],
+            coilWhineDetected = scalars[9] > 0.5f,
+            howlNotchHz = scalars[10],
+            howlNotchProminenceDb = scalars[11],
+            pitchHz = scalars[12],
+            pitchConfidence = scalars[13],
+            certiAptRolloffHz = scalars[14],
+            ambientNoiseDbfs = scalars[15],
+            micDriftDb = scalars[16],
+            wassersteinEps = scalars[17],
+            psiGap = scalars[18],
+            certifiedLowerBound = scalars[19],
+            certiAptActive = scalars[20] > 0.5f,
+            certiAptProgress = scalars[21],
+            driverThdRattle = scalars[22],
+            sweepActive = scalars[23] > 0.5f,
+            frcBandDb = frcDb.copyOf(FRC_BANDS),
+            driverBandDb = driverDb.copyOf(FRC_BANDS),
+            deeproomSpec28x5 = deeproom.copyOf(DEEPROOM_SPEC_LEN),
+            elfSpec12x48 = elfSpec.copyOf(ELF_SPEC_LEN),
+        )
+    }
+
+    fun exportRoomIrWav(sampleRateHz: Int = 48_000): ByteArray {
+        if (!isAvailable()) return ByteArray(0)
+        return nativeExportRoomIrWav(sampleRateHz)
+    }
+
+    fun synthesizeMaskingNoise(
+        samples: Int = 24_000,
+        sampleRateHz: Int = 48_000,
+        kind: Int = 1,
+        centerHz: Float = 1000f,
+    ): FloatArray {
+        if (!isAvailable()) return FloatArray(0)
+        return nativeSynthesizeMaskingNoise(samples, sampleRateHz, kind, centerHz)
     }
 
     fun startCalibration(): Boolean {
@@ -259,12 +420,12 @@ object AcousticCoreBridge {
             dopplerLowerBandRms = buf[29],
             dopplerLeftEnergy = buf[30],
             dopplerRightEnergy = buf[31],
-            sleepRespirationWave = buf[32],
-            sleepBpm = buf[33],
-            sleepApneaAlert = buf[34] > 0.5f,
-            sleepApneaCount = buf[35].toInt(),
-            sleepMovementSpike = buf[36] > 0.5f,
-            sleepChestDistanceM = buf[37],
+            nightMotionEnergy = buf[32],
+            nightMotionSpike = buf[33] > 0.5f,
+            nightAmbientDbSpl = buf[34],
+            nightBurstCount = buf[35].toInt(),
+            nightMotionCount = buf[36].toInt(),
+            nightMotionDistanceM = buf[37],
             accelSampleRateHz = buf[38],
             accelPeakFreqHz = buf[39],
             accelRmsMps2 = buf[40],
@@ -289,18 +450,42 @@ object AcousticCoreBridge {
         clutterThreshold: Float,
         echoGain: Float,
     )
+    private external fun nativeConfigureChirpEnv(useDeepRoomPulse: Boolean, ambientTempC: Float)
     private external fun nativeConfigureDoppler(
         leftHz: Float,
         rightHz: Float,
         sensitivity: Float,
         displayRotation: Int,
     )
-    private external fun nativeConfigureSleep(
+    private external fun nativeConfigureNightMotion(
         lowHz: Float,
         highHz: Float,
         useCwMode: Boolean,
         sweepMs: Float,
     )
+    private external fun nativeStartCertiAptSweep(stealth20Pct: Boolean): Boolean
+    private external fun nativeStopCertiAptSweep()
+    private external fun nativeStartAcousticSweep(
+        channelTarget: Int,
+        lowHz: Float,
+        highHz: Float,
+        durationMs: Float,
+    ): Boolean
+    private external fun nativeProbeHardwareCapabilities(outCaps: IntArray): Int
+    private external fun nativePollWorkspace1Lab(
+        outScalars: FloatArray,
+        outFrcDb: FloatArray,
+        outDriverDb: FloatArray,
+        outDeeproom: FloatArray,
+        outElf: FloatArray,
+    ): Int
+    private external fun nativeExportRoomIrWav(sampleRateHz: Int): ByteArray
+    private external fun nativeSynthesizeMaskingNoise(
+        samples: Int,
+        sampleRateHz: Int,
+        kind: Int,
+        centerHz: Float,
+    ): FloatArray
     private external fun nativeStartCalibration(): Boolean
     private external fun nativeStopCalibration()
     private external fun nativePushAccelerometerSamples(xyzInterleaved: FloatArray, sampleRateHz: Float)

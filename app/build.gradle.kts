@@ -50,6 +50,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        aidl = true
     }
 
     packaging {
@@ -138,6 +139,12 @@ dependencies {
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.mediapipe.tasks.vision)
     implementation(libs.onnxruntime.android)
+    implementation(libs.filament.android)
+    implementation(libs.filament.utils.android)
+    implementation(libs.filament.gltfio.android)
+    implementation(libs.shizuku.api)
+    implementation(libs.shizuku.provider)
+    implementation(libs.hiddenapibypass)
     implementation(libs.bouncycastle.bcprov)
     implementation(libs.bouncycastle.bcpkix)
 

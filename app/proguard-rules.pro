@@ -5,3 +5,7 @@
     *;
 }
 -keep class ai.onnxruntime.** { *; }
+-keep class rikka.shizuku.** { *; }
+-keep class com.echosense.suite.shizuku.** { *; }
+-keep class org.lsposed.hiddenapibypass.** { *; }
+-keep class com.google.android.filament.** { *; }

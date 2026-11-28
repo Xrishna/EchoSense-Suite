@@ -1,10 +1,15 @@
+use crate::acoustics::{
+    analyze_driver_sweep, analyze_interference_spectrum, analyze_room_ir, DriverSweepResult,
+    InterferenceMetrics, RoomAcousticsMetrics, SweepChannelTarget,
+};
+use crate::certiapt::{CertiAptProfiler, FrcProfile, FRC_BANDS};
 use crate::doppler::{DopplerOutput, DualToneDopplerProcessor};
 use crate::dsp::{
     AccelLabProcessor, AccelMetrics, CalibrationResult, CalibrationSweep, ChirpOutput,
-    ChirpSonarProcessor, CALIBRATION_FREQS_HZ, CALIBRATION_STEP_COUNT, CHIRP_FFT_SIZE, PDP_BINS,
-    TRACE_48K_LEN, VIBRATION_SPECTRUM_BINS,
+    ChirpSonarProcessor, CALIBRATION_FREQS_HZ, CALIBRATION_STEP_COUNT, CHIRP_FFT_SIZE,
+    DEEPROOM_SPEC_LEN, ELF_SPEC_LEN, PDP_BINS, TRACE_48K_LEN, VIBRATION_SPECTRUM_BINS,
 };
-use crate::sleep_fmcw::{SleepFmcwProcessor, SleepOutput};
+use crate::sleep_fmcw::{NightMotionOutput, NightMotionProcessor};
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,7 +26,7 @@ const RING_BUFFER_FRAMES: usize = 65536;
 pub enum EngineMode {
     ChirpSonar = 0,
     DualDoppler = 1,
-    SleepFmcw = 2,
+    NightMotion = 2,
     AccelLab = 3,
 }
 
@@ -29,7 +34,7 @@ impl EngineMode {
     pub fn from_i32(v: i32) -> Self {
         match v {
             1 => Self::DualDoppler,
-            2 => Self::SleepFmcw,
+            2 => Self::NightMotion,
             3 => Self::AccelLab,
             _ => Self::ChirpSonar,
         }
@@ -51,7 +56,7 @@ pub struct TelemetrySnapshot {
     pub calib_progress: f32,
     pub calib_result: CalibrationResult,
     pub doppler: DopplerOutput,
-    pub sleep: SleepOutput,
+    pub night_motion: NightMotionOutput,
     pub accel: AccelMetrics,
     pub pulse_seq: u32,
 }
@@ -72,9 +77,40 @@ impl Default for TelemetrySnapshot {
             calib_progress: 0.0,
             calib_result: CalibrationResult::default(),
             doppler: DopplerOutput::default(),
-            sleep: SleepOutput::default(),
+            night_motion: NightMotionOutput::default(),
             accel: AccelMetrics::default(),
             pulse_seq: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Workspace1LabSnapshot {
+    pub frc: FrcProfile,
+    pub certiapt_active: bool,
+    pub acoustics: RoomAcousticsMetrics,
+    pub interference: InterferenceMetrics,
+    pub driver_sweep: DriverSweepResult,
+    pub sweep_active: bool,
+    pub sweep_progress: f32,
+    pub deeproom_spec: [f32; DEEPROOM_SPEC_LEN],
+    pub elf_spec: [f32; ELF_SPEC_LEN],
+    pub hw_caps: [i32; 9],
+}
+
+impl Default for Workspace1LabSnapshot {
+    fn default() -> Self {
+        Self {
+            frc: FrcProfile::default(),
+            certiapt_active: false,
+            acoustics: RoomAcousticsMetrics::default(),
+            interference: InterferenceMetrics::default(),
+            driver_sweep: DriverSweepResult::default(),
+            sweep_active: false,
+            sweep_progress: 0.0,
+            deeproom_spec: [0.0; DEEPROOM_SPEC_LEN],
+            elf_spec: [0.0; ELF_SPEC_LEN],
+            hw_caps: [1, 0, 0, 0, 0, 0, 0, 192, 48_000],
         }
     }
 }
@@ -120,12 +156,12 @@ impl TelemetrySnapshot {
         out[30] = self.doppler.left_energy;
         out[31] = self.doppler.right_energy;
 
-        out[32] = self.sleep.respiration_wave;
-        out[33] = self.sleep.bpm;
-        out[34] = if self.sleep.apnea_alert { 1.0 } else { 0.0 };
-        out[35] = self.sleep.apnea_count as f32;
-        out[36] = if self.sleep.movement_spike { 1.0 } else { 0.0 };
-        out[37] = self.sleep.chest_distance_m;
+        out[32] = self.night_motion.gross_motion_energy;
+        out[33] = if self.night_motion.gross_motion_spike { 1.0 } else { 0.0 };
+        out[34] = self.night_motion.ambient_db_spl;
+        out[35] = self.night_motion.nocturnal_burst_count as f32;
+        out[36] = self.night_motion.motion_event_count as f32;
+        out[37] = self.night_motion.nearest_motion_distance_m;
 
         out[38] = self.accel.sample_rate_hz;
         out[39] = self.accel.peak_freq_hz;
@@ -182,13 +218,23 @@ pub struct EngineAtomics {
     pub doppler_sens: AtomicU32,
     pub display_rotation: AtomicI32,
 
-    pub sleep_low_hz: AtomicU32,
-    pub sleep_high_hz: AtomicU32,
-    pub sleep_cw_mode: AtomicBool,
-    pub sleep_sweep_ms: AtomicU32,
+    pub night_low_hz: AtomicU32,
+    pub night_high_hz: AtomicU32,
+    pub night_cw_mode: AtomicBool,
+    pub night_sweep_ms: AtomicU32,
 
     pub calib_active: AtomicBool,
     pub calib_freq_bits: AtomicU32,
+
+    pub use_deeproom_pulse: AtomicBool,
+    pub ambient_temp_c_bits: AtomicU32,
+    pub certiapt_active: AtomicBool,
+    pub certiapt_stealth: AtomicBool,
+    pub sweep_active: AtomicBool,
+    pub sweep_target: AtomicI32,
+    pub sweep_low_hz: AtomicU32,
+    pub sweep_high_hz: AtomicU32,
+    pub sweep_dur_ms: AtomicU32,
 }
 
 impl EngineAtomics {
@@ -217,13 +263,23 @@ impl EngineAtomics {
             doppler_sens: AtomicU32::new(1.0f32.to_bits()),
             display_rotation: AtomicI32::new(0),
 
-            sleep_low_hz: AtomicU32::new(18_000.0f32.to_bits()),
-            sleep_high_hz: AtomicU32::new(20_000.0f32.to_bits()),
-            sleep_cw_mode: AtomicBool::new(false),
-            sleep_sweep_ms: AtomicU32::new(40.0f32.to_bits()),
+            night_low_hz: AtomicU32::new(18_000.0f32.to_bits()),
+            night_high_hz: AtomicU32::new(20_000.0f32.to_bits()),
+            night_cw_mode: AtomicBool::new(false),
+            night_sweep_ms: AtomicU32::new(40.0f32.to_bits()),
 
             calib_active: AtomicBool::new(false),
             calib_freq_bits: AtomicU32::new(CALIBRATION_FREQS_HZ[0].to_bits()),
+
+            use_deeproom_pulse: AtomicBool::new(false),
+            ambient_temp_c_bits: AtomicU32::new(19.3f32.to_bits()),
+            certiapt_active: AtomicBool::new(false),
+            certiapt_stealth: AtomicBool::new(false),
+            sweep_active: AtomicBool::new(false),
+            sweep_target: AtomicI32::new(0),
+            sweep_low_hz: AtomicU32::new(40.0f32.to_bits()),
+            sweep_high_hz: AtomicU32::new(20_000.0f32.to_bits()),
+            sweep_dur_ms: AtomicU32::new(1200.0f32.to_bits()),
         }
     }
 
@@ -255,14 +311,22 @@ struct TxSynthesizer {
     phase_l: f32,
     phase_r: f32,
 
-    sleep_lut: [f32; TX_LUT_MAX_LEN],
-    sleep_len: usize,
-    sleep_cursor: usize,
-    sleep_cw_mode: bool,
-    sleep_cw_hz: f32,
-    sleep_cw_phase: f32,
+    night_lut: [f32; TX_LUT_MAX_LEN],
+    night_len: usize,
+    night_cursor: usize,
+    night_cw_mode: bool,
+    night_cw_hz: f32,
+    night_cw_phase: f32,
 
     calib_phase: f32,
+    use_deeproom_pulse: bool,
+    certiapt_prng: u32,
+    sweep_phase: f32,
+    sweep_sample: usize,
+    sweep_total_samples: usize,
+    sweep_low_hz: f32,
+    sweep_high_hz: f32,
+    sweep_target: SweepChannelTarget,
 }
 
 #[allow(dead_code)]
@@ -281,13 +345,21 @@ impl TxSynthesizer {
             doppler_right_hz: 19_800.0,
             phase_l: 0.0,
             phase_r: 0.0,
-            sleep_lut: [0.0; TX_LUT_MAX_LEN],
-            sleep_len: 1920,
-            sleep_cursor: 0,
-            sleep_cw_mode: false,
-            sleep_cw_hz: 20_000.0,
-            sleep_cw_phase: 0.0,
+            night_lut: [0.0; TX_LUT_MAX_LEN],
+            night_len: 1920,
+            night_cursor: 0,
+            night_cw_mode: false,
+            night_cw_hz: 20_000.0,
+            night_cw_phase: 0.0,
             calib_phase: 0.0,
+            use_deeproom_pulse: false,
+            certiapt_prng: 0x9E37_79B9,
+            sweep_phase: 0.0,
+            sweep_sample: 0,
+            sweep_total_samples: 48_000,
+            sweep_low_hz: 40.0,
+            sweep_high_hz: 20_000.0,
+            sweep_target: SweepChannelTarget::StereoLR,
         }
     }
 
@@ -299,30 +371,95 @@ impl TxSynthesizer {
         self.seen_gen = gen;
         self.sample_rate = (atomics.sample_rate_hz.load(Ordering::Relaxed) as f32).max(8000.0);
         self.mode = EngineMode::from_i32(atomics.mode.load(Ordering::Relaxed) as i32);
-        self.gain = EngineAtomics::f32(&atomics.output_gain_bits).clamp(0.0, 0.95);
+        let raw_gain = EngineAtomics::f32(&atomics.output_gain_bits).clamp(0.0, 0.95);
+        self.gain = if atomics.certiapt_stealth.load(Ordering::Relaxed) {
+            raw_gain.min(0.20)
+        } else {
+            raw_gain
+        };
+        self.use_deeproom_pulse = atomics.use_deeproom_pulse.load(Ordering::Relaxed);
 
         let c_lo = EngineAtomics::f32(&atomics.chirp_low_hz).clamp(1000.0, self.sample_rate * 0.45);
         let c_hi = EngineAtomics::f32(&atomics.chirp_high_hz).clamp(c_lo + 200.0, self.sample_rate * 0.48);
-        let c_dur = EngineAtomics::f32(&atomics.chirp_dur_ms).clamp(2.0, 30.0);
+        let c_dur = if self.use_deeproom_pulse {
+            2.0
+        } else {
+            EngineAtomics::f32(&atomics.chirp_dur_ms).clamp(2.0, 30.0)
+        };
         let c_int = EngineAtomics::f32(&atomics.chirp_interval_ms).clamp(40.0, 500.0);
         self.chirp_len = ((self.sample_rate * c_dur / 1000.0).round() as usize).clamp(16, TX_LUT_MAX_LEN);
         self.chirp_pri = ((self.sample_rate * c_int / 1000.0).round() as usize).max(self.chirp_len + 64);
-        fill_log_chirp_lut(&mut self.chirp_lut[..self.chirp_len], self.sample_rate, c_lo, c_hi);
+        if self.use_deeproom_pulse {
+            let fc = c_hi.min(20_000.0);
+            fill_log_chirp_lut(&mut self.chirp_lut[..self.chirp_len], self.sample_rate, fc, fc);
+        } else {
+            fill_log_chirp_lut(&mut self.chirp_lut[..self.chirp_len], self.sample_rate, c_lo, c_hi);
+        }
 
         self.doppler_left_hz = EngineAtomics::f32(&atomics.doppler_left_hz).clamp(12000.0, 20400.0);
         self.doppler_right_hz = EngineAtomics::f32(&atomics.doppler_right_hz).clamp(12000.0, 20400.0);
 
-        let s_lo = EngineAtomics::f32(&atomics.sleep_low_hz).clamp(14000.0, self.sample_rate * 0.45);
-        let s_hi = EngineAtomics::f32(&atomics.sleep_high_hz).clamp(s_lo + 200.0, self.sample_rate * 0.48);
-        let s_ms = EngineAtomics::f32(&atomics.sleep_sweep_ms).clamp(25.0, 80.0);
-        self.sleep_cw_mode = atomics.sleep_cw_mode.load(Ordering::Relaxed);
-        self.sleep_cw_hz = s_hi;
-        self.sleep_len = ((self.sample_rate * s_ms / 1000.0).round() as usize).clamp(512, TX_LUT_MAX_LEN);
-        fill_log_chirp_lut(&mut self.sleep_lut[..self.sleep_len], self.sample_rate, s_lo, s_hi);
+        let s_lo = EngineAtomics::f32(&atomics.night_low_hz).clamp(14000.0, self.sample_rate * 0.45);
+        let s_hi = EngineAtomics::f32(&atomics.night_high_hz).clamp(s_lo + 200.0, self.sample_rate * 0.48);
+        let s_ms = EngineAtomics::f32(&atomics.night_sweep_ms).clamp(25.0, 80.0);
+        self.night_cw_mode = atomics.night_cw_mode.load(Ordering::Relaxed);
+        self.night_cw_hz = s_hi;
+        self.night_len = ((self.sample_rate * s_ms / 1000.0).round() as usize).clamp(512, TX_LUT_MAX_LEN);
+        fill_log_chirp_lut(&mut self.night_lut[..self.night_len], self.sample_rate, s_lo, s_hi);
+
+        self.sweep_low_hz = EngineAtomics::f32(&atomics.sweep_low_hz).clamp(20.0, 18_000.0);
+        self.sweep_high_hz = EngineAtomics::f32(&atomics.sweep_high_hz).clamp(self.sweep_low_hz + 100.0, self.sample_rate * 0.47);
+        let sweep_ms = EngineAtomics::f32(&atomics.sweep_dur_ms).clamp(250.0, 3000.0);
+        self.sweep_total_samples = ((self.sample_rate * sweep_ms / 1000.0).round() as usize).max(2048);
+        self.sweep_target = SweepChannelTarget::from_i32(atomics.sweep_target.load(Ordering::Relaxed));
+        if !atomics.sweep_active.load(Ordering::Relaxed) {
+            self.sweep_sample = 0;
+            self.sweep_phase = 0.0;
+        }
+        if !atomics.certiapt_active.load(Ordering::Relaxed) {
+            self.certiapt_prng = 0x9E37_79B9;
+        }
     }
 
     #[inline]
     fn render_frame(&mut self, atomics: &EngineAtomics) -> (f32, f32) {
+        if atomics.certiapt_active.load(Ordering::Relaxed) {
+            let mut x = self.certiapt_prng;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let r1 = ((x >> 8) as f32 / 8_388_608.0) - 1.0;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.certiapt_prng = x;
+            let r2 = ((x >> 8) as f32 / 8_388_608.0) - 1.0;
+            let g = if atomics.certiapt_stealth.load(Ordering::Relaxed) {
+                self.gain.min(0.20)
+            } else {
+                self.gain.max(0.32)
+            };
+            let v = 0.5 * (r1 + r2) * g;
+            return (v, v);
+        }
+
+        if atomics.sweep_active.load(Ordering::Relaxed) {
+            let prog = (self.sweep_sample as f32 / self.sweep_total_samples.max(1) as f32).clamp(0.0, 1.0);
+            let ratio = self.sweep_high_hz / self.sweep_low_hz.max(20.0);
+            let inst_hz = self.sweep_low_hz * ratio.powf(prog);
+            self.sweep_phase += 2.0 * PI * inst_hz / self.sample_rate;
+            if self.sweep_phase >= 2.0 * PI {
+                self.sweep_phase -= 2.0 * PI;
+            }
+            self.sweep_sample = (self.sweep_sample + 1) % self.sweep_total_samples.max(1);
+            let v = self.sweep_phase.sin() * self.gain.max(0.28);
+            return match self.sweep_target {
+                SweepChannelTarget::DriverFL | SweepChannelTarget::DriverRL => (v, 0.0),
+                SweepChannelTarget::DriverFR | SweepChannelTarget::DriverRR => (0.0, v),
+                SweepChannelTarget::StereoLR => (v, v),
+            };
+        }
+
         if atomics.calib_active.load(Ordering::Relaxed) {
             let freq = EngineAtomics::f32(&atomics.calib_freq_bits).clamp(1000.0, self.sample_rate * 0.48);
             let dphi = 2.0 * PI * freq / self.sample_rate;
@@ -362,18 +499,18 @@ impl TxSynthesizer {
                 }
                 (l, r)
             }
-            EngineMode::SleepFmcw => {
-                if self.sleep_cw_mode {
-                    let dphi = 2.0 * PI * self.sleep_cw_hz / self.sample_rate;
-                    let s = self.sleep_cw_phase.sin() * self.gain;
-                    self.sleep_cw_phase += dphi;
-                    if self.sleep_cw_phase >= 2.0 * PI {
-                        self.sleep_cw_phase -= 2.0 * PI;
+            EngineMode::NightMotion => {
+                if self.night_cw_mode {
+                    let dphi = 2.0 * PI * self.night_cw_hz / self.sample_rate;
+                    let s = self.night_cw_phase.sin() * self.gain;
+                    self.night_cw_phase += dphi;
+                    if self.night_cw_phase >= 2.0 * PI {
+                        self.night_cw_phase -= 2.0 * PI;
                     }
                     (s, s)
                 } else {
-                    let s = self.sleep_lut[self.sleep_cursor] * self.gain;
-                    self.sleep_cursor = (self.sleep_cursor + 1) % self.sleep_len;
+                    let s = self.night_lut[self.night_cursor] * self.gain;
+                    self.night_cursor = (self.night_cursor + 1) % self.night_len;
                     (s, s)
                 }
             }
@@ -409,6 +546,7 @@ pub struct AcousticEngine {
     atomics: Arc<EngineAtomics>,
     telemetry: Arc<Mutex<TelemetrySnapshot>>,
     latest_trace: Arc<Mutex<EchoTrace48k>>,
+    lab_state: Arc<Mutex<Workspace1LabSnapshot>>,
     accel_proc: Mutex<AccelLabProcessor>,
     worker_threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -419,6 +557,7 @@ impl AcousticEngine {
             atomics: Arc::new(EngineAtomics::new()),
             telemetry: Arc::new(Mutex::new(TelemetrySnapshot::default())),
             latest_trace: Arc::new(Mutex::new(EchoTrace48k::default())),
+            lab_state: Arc::new(Mutex::new(Workspace1LabSnapshot::default())),
             accel_proc: Mutex::new(AccelLabProcessor::new()),
             worker_threads: Mutex::new(Vec::new()),
         }
@@ -465,12 +604,118 @@ impl AcousticEngine {
         self.atomics.bump_gen();
     }
 
-    pub fn configure_sleep(&self, low_hz: f32, high_hz: f32, use_cw_mode: bool, sweep_ms: f32) {
-        self.atomics.sleep_low_hz.store(low_hz.to_bits(), Ordering::Relaxed);
-        self.atomics.sleep_high_hz.store(high_hz.to_bits(), Ordering::Relaxed);
-        self.atomics.sleep_cw_mode.store(use_cw_mode, Ordering::Relaxed);
-        self.atomics.sleep_sweep_ms.store(sweep_ms.to_bits(), Ordering::Relaxed);
+    pub fn configure_night_motion(&self, low_hz: f32, high_hz: f32, use_cw_mode: bool, sweep_ms: f32) {
+        self.atomics.night_low_hz.store(low_hz.to_bits(), Ordering::Relaxed);
+        self.atomics.night_high_hz.store(high_hz.to_bits(), Ordering::Relaxed);
+        self.atomics.night_cw_mode.store(use_cw_mode, Ordering::Relaxed);
+        self.atomics.night_sweep_ms.store(sweep_ms.to_bits(), Ordering::Relaxed);
         self.atomics.bump_gen();
+    }
+
+    pub fn configure_chirp_env(&self, use_deeproom_pulse: bool, ambient_temp_c: f32) {
+        self.atomics.use_deeproom_pulse.store(use_deeproom_pulse, Ordering::Relaxed);
+        self.atomics.ambient_temp_c_bits.store(ambient_temp_c.to_bits(), Ordering::Relaxed);
+        self.atomics.bump_gen();
+    }
+
+    pub fn start_certiapt_sweep(&self, stealth_20pct: bool) -> bool {
+        if !self.atomics.running.load(Ordering::Acquire) {
+            return false;
+        }
+        self.atomics.certiapt_stealth.store(stealth_20pct, Ordering::Relaxed);
+        self.atomics.certiapt_active.store(true, Ordering::Release);
+        self.atomics.bump_gen();
+        true
+    }
+
+    pub fn stop_certiapt_sweep(&self) {
+        self.atomics.certiapt_active.store(false, Ordering::Release);
+        self.atomics.bump_gen();
+    }
+
+    pub fn start_acoustic_sweep(&self, target: i32, low_hz: f32, high_hz: f32, dur_ms: f32) -> bool {
+        if !self.atomics.running.load(Ordering::Acquire) {
+            return false;
+        }
+        self.atomics.sweep_target.store(target, Ordering::Relaxed);
+        self.atomics.sweep_low_hz.store(low_hz.to_bits(), Ordering::Relaxed);
+        self.atomics.sweep_high_hz.store(high_hz.to_bits(), Ordering::Relaxed);
+        self.atomics.sweep_dur_ms.store(dur_ms.to_bits(), Ordering::Relaxed);
+        self.atomics.sweep_active.store(true, Ordering::Release);
+        self.atomics.bump_gen();
+        true
+    }
+
+    pub fn poll_workspace1_lab(
+        &self,
+        out_scalars: &mut [f32],
+        out_frc_db: &mut [f32],
+        out_driver_db: &mut [f32],
+        out_deeproom: &mut [f32],
+        out_elf: &mut [f32],
+    ) -> i32 {
+        let Ok(lab) = self.lab_state.lock() else {
+            return 0;
+        };
+        if out_scalars.len() >= 24 {
+            out_scalars[0] = lab.acoustics.rt60_sec;
+            out_scalars[1] = lab.acoustics.c50_db;
+            out_scalars[2] = lab.acoustics.c80_db;
+            out_scalars[3] = lab.acoustics.decay_r2;
+            out_scalars[4] = lab.interference.hum_50hz_db;
+            out_scalars[5] = lab.interference.hum_60hz_db;
+            out_scalars[6] = if lab.interference.hum_detected { 1.0 } else { 0.0 };
+            out_scalars[7] = lab.interference.coil_whine_hz;
+            out_scalars[8] = lab.interference.coil_whine_snr_db;
+            out_scalars[9] = if lab.interference.coil_whine_detected { 1.0 } else { 0.0 };
+            out_scalars[10] = lab.interference.howl_notch_hz;
+            out_scalars[11] = lab.interference.howl_notch_prominence_db;
+            out_scalars[12] = lab.interference.pitch_hz;
+            out_scalars[13] = lab.interference.pitch_confidence;
+            out_scalars[14] = lab.frc.rolloff_hz;
+            out_scalars[15] = lab.frc.ambient_noise_dbfs;
+            out_scalars[16] = lab.frc.mic_drift_db;
+            out_scalars[17] = lab.frc.wasserstein_eps;
+            out_scalars[18] = lab.frc.psi_gap;
+            out_scalars[19] = lab.frc.certified_lower_bound;
+            out_scalars[20] = if lab.certiapt_active { 1.0 } else { 0.0 };
+            out_scalars[21] = lab.frc.progress;
+            out_scalars[22] = lab.driver_sweep.thd_rattle_ratio;
+            out_scalars[23] = if lab.sweep_active { 1.0 } else { 0.0 };
+        }
+        if out_frc_db.len() >= FRC_BANDS {
+            out_frc_db[..FRC_BANDS].copy_from_slice(&lab.frc.mag_db);
+        }
+        if out_driver_db.len() >= FRC_BANDS {
+            out_driver_db[..FRC_BANDS].copy_from_slice(&lab.driver_sweep.band_db);
+        }
+        if out_deeproom.len() >= DEEPROOM_SPEC_LEN {
+            out_deeproom[..DEEPROOM_SPEC_LEN].copy_from_slice(&lab.deeproom_spec);
+        }
+        if out_elf.len() >= ELF_SPEC_LEN {
+            out_elf[..ELF_SPEC_LEN].copy_from_slice(&lab.elf_spec);
+        }
+        24
+    }
+
+    pub fn export_room_ir_wav(&self, sample_rate_hz: u32) -> Vec<u8> {
+        let ir = if let Ok(trace) = self.latest_trace.lock() {
+            trace.ir_48k.clone()
+        } else {
+            vec![0.0; TRACE_48K_LEN]
+        };
+        crate::acoustics::encode_wav_pcm16(&ir, sample_rate_hz)
+    }
+
+    pub fn probe_hardware_capabilities(&self) -> [i32; 9] {
+        #[cfg(target_os = "android")]
+        let caps = android_audio::probe_hardware_capabilities();
+        #[cfg(not(target_os = "android"))]
+        let caps = [1, 0, 0, 0, 0, 0, 0, 192, 48_000];
+        if let Ok(mut lab) = self.lab_state.lock() {
+            lab.hw_caps = caps;
+        }
+        caps
     }
 
     pub fn start_calibration(&self) -> bool {
@@ -568,10 +813,11 @@ impl AcousticEngine {
         let atomics_dsp = Arc::clone(&self.atomics);
         let telemetry_dsp = Arc::clone(&self.telemetry);
         let trace_dsp = Arc::clone(&self.latest_trace);
+        let lab_dsp = Arc::clone(&self.lab_state);
         let dsp_handle = std::thread::Builder::new()
             .name("echosense-dsp".to_string())
             .spawn(move || {
-                run_dsp_worker(atomics_dsp, telemetry_dsp, trace_dsp, consumer);
+                run_dsp_worker(atomics_dsp, telemetry_dsp, trace_dsp, lab_dsp, consumer);
             });
 
         match dsp_handle {
@@ -604,6 +850,8 @@ impl AcousticEngine {
     pub fn stop(&self) {
         self.atomics.running.store(false, Ordering::Release);
         self.atomics.calib_active.store(false, Ordering::Release);
+        self.atomics.certiapt_active.store(false, Ordering::Release);
+        self.atomics.sweep_active.store(false, Ordering::Release);
         let handles: Vec<JoinHandle<()>> = if let Ok(mut threads) = self.worker_threads.lock() {
             threads.drain(..).collect()
         } else {
@@ -616,6 +864,10 @@ impl AcousticEngine {
             snap.running = false;
             snap.calib_active = false;
         }
+        if let Ok(mut lab) = self.lab_state.lock() {
+            lab.certiapt_active = false;
+            lab.sweep_active = false;
+        }
     }
 }
 
@@ -624,19 +876,26 @@ fn run_dsp_worker(
     atomics: Arc<EngineAtomics>,
     telemetry: Arc<Mutex<TelemetrySnapshot>>,
     latest_trace: Arc<Mutex<EchoTrace48k>>,
+    lab_state: Arc<Mutex<Workspace1LabSnapshot>>,
     mut consumer: rtrb::Consumer<f32>,
 ) {
     let mut fs = (atomics.sample_rate_hz.load(Ordering::Relaxed) as f32).max(8000.0);
     let mut chirp_proc = ChirpSonarProcessor::new(fs);
     let mut doppler_proc = DualToneDopplerProcessor::new(fs);
-    let mut sleep_proc = SleepFmcwProcessor::new(fs);
+    let mut night_proc = NightMotionProcessor::new(fs);
     let mut calib_sweep = CalibrationSweep::new(fs);
+    let mut certi_prof = CertiAptProfiler::new(fs);
 
     let mut batch: Vec<f32> = Vec::with_capacity(2048);
     let mut chirp_rx_buf: Vec<f32> = Vec::with_capacity(CHIRP_FFT_SIZE * 2);
+    let mut sweep_rx_buf: Vec<f32> = Vec::with_capacity(16384);
+    let mut interference_ring: Vec<f32> = Vec::with_capacity(4096);
 
     let mut seen_gen = 0u32;
     let mut was_calib = false;
+    let mut was_certi = false;
+    let mut was_sweep = false;
+    let mut sweep_target_samples = 48_000usize;
     let mut calib_settle_samples = 0usize;
     let mut last_calib_step = usize::MAX;
     let mut pulse_seq = 0u32;
@@ -655,6 +914,10 @@ fn run_dsp_worker(
                 EngineAtomics::f32(&atomics.clutter_threshold),
                 EngineAtomics::f32(&atomics.echo_gain),
             );
+            chirp_proc.set_environment(
+                atomics.use_deeproom_pulse.load(Ordering::Relaxed),
+                EngineAtomics::f32(&atomics.ambient_temp_c_bits),
+            );
             doppler_proc.configure(
                 fs,
                 EngineAtomics::f32(&atomics.doppler_left_hz),
@@ -662,12 +925,12 @@ fn run_dsp_worker(
                 EngineAtomics::f32(&atomics.doppler_sens),
                 atomics.display_rotation.load(Ordering::Relaxed),
             );
-            sleep_proc.configure(
+            night_proc.configure(
                 fs,
-                EngineAtomics::f32(&atomics.sleep_low_hz),
-                EngineAtomics::f32(&atomics.sleep_high_hz),
-                atomics.sleep_cw_mode.load(Ordering::Relaxed),
-                EngineAtomics::f32(&atomics.sleep_sweep_ms),
+                EngineAtomics::f32(&atomics.night_low_hz),
+                EngineAtomics::f32(&atomics.night_high_hz),
+                atomics.night_cw_mode.load(Ordering::Relaxed),
+                EngineAtomics::f32(&atomics.night_sweep_ms),
             );
         }
 
@@ -681,6 +944,67 @@ fn run_dsp_worker(
 
         if batch.is_empty() {
             std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
+        interference_ring.extend_from_slice(&batch);
+        if interference_ring.len() > 4096 {
+            let drain = interference_ring.len() - 4096;
+            interference_ring.drain(..drain);
+        }
+        if interference_ring.len() >= 4096 {
+            let inf = analyze_interference_spectrum(&interference_ring, fs);
+            if let Ok(mut lab) = lab_state.lock() {
+                lab.interference = inf;
+            }
+        }
+
+        let certi_now = atomics.certiapt_active.load(Ordering::Acquire);
+        if certi_now && !was_certi {
+            certi_prof.start(fs, atomics.certiapt_stealth.load(Ordering::Relaxed), 3.0);
+        } else if !certi_now && was_certi {
+            certi_prof.stop();
+        }
+        was_certi = certi_now;
+        if certi_now {
+            let finished = certi_prof.push_rx(&batch, None);
+            if finished {
+                atomics.certiapt_active.store(false, Ordering::Release);
+                was_certi = false;
+            }
+            if let Ok(mut lab) = lab_state.lock() {
+                lab.certiapt_active = !finished;
+                lab.frc = certi_prof.profile.clone();
+            }
+            continue;
+        }
+
+        let sweep_now = atomics.sweep_active.load(Ordering::Acquire);
+        if sweep_now && !was_sweep {
+            sweep_rx_buf.clear();
+            let dur_ms = EngineAtomics::f32(&atomics.sweep_dur_ms).clamp(250.0, 3000.0);
+            sweep_target_samples = ((fs * dur_ms / 1000.0).round() as usize).clamp(4096, 131_072);
+        }
+        was_sweep = sweep_now;
+        if sweep_now {
+            sweep_rx_buf.extend_from_slice(&batch);
+            let done = sweep_rx_buf.len() >= sweep_target_samples;
+            if done {
+                let target = SweepChannelTarget::from_i32(atomics.sweep_target.load(Ordering::Relaxed));
+                let lo = EngineAtomics::f32(&atomics.sweep_low_hz);
+                let hi = EngineAtomics::f32(&atomics.sweep_high_hz);
+                let res = analyze_driver_sweep(&sweep_rx_buf, fs, lo, hi, target);
+                atomics.sweep_active.store(false, Ordering::Release);
+                was_sweep = false;
+                if let Ok(mut lab) = lab_state.lock() {
+                    lab.driver_sweep = res;
+                    lab.sweep_active = false;
+                    lab.sweep_progress = 1.0;
+                }
+            } else if let Ok(mut lab) = lab_state.lock() {
+                lab.sweep_active = true;
+                lab.sweep_progress = (sweep_rx_buf.len() as f32 / sweep_target_samples.max(1) as f32).clamp(0.0, 1.0);
+            }
             continue;
         }
 
@@ -744,10 +1068,17 @@ fn run_dsp_worker(
                     chirp_rx_buf.drain(..advance.min(chirp_rx_buf.len()));
                     pulse_seq = pulse_seq.wrapping_add(1);
 
+                    let ir_ref = chirp_proc.latest_ir_48k();
+                    let acoustics = analyze_room_ir(ir_ref, fs);
                     if let Ok(mut trace) = latest_trace.lock() {
                         trace.pulse_seq = pulse_seq;
-                        trace.ir_48k.copy_from_slice(chirp_proc.latest_ir_48k());
+                        trace.ir_48k.copy_from_slice(ir_ref);
                         trace.raw_rx_48k.copy_from_slice(chirp_proc.latest_rx_48k());
+                    }
+                    if let Ok(mut lab) = lab_state.lock() {
+                        lab.acoustics = acoustics;
+                        lab.deeproom_spec.copy_from_slice(&out.deeproom_spec);
+                        lab.elf_spec.copy_from_slice(&out.elf_spec);
                     }
 
                     if let Ok(mut snap) = telemetry.lock() {
@@ -769,14 +1100,14 @@ fn run_dsp_worker(
                     snap.pulse_seq = pulse_seq;
                 }
             }
-            EngineMode::SleepFmcw => {
+            EngineMode::NightMotion => {
                 chirp_rx_buf.clear();
-                sleep_proc.push_rx_samples(&batch);
+                night_proc.push_rx_samples(&batch);
                 pulse_seq = pulse_seq.wrapping_add(1);
                 if let Ok(mut snap) = telemetry.lock() {
                     populate_hw_stats(&atomics, &mut snap);
-                    snap.mode = EngineMode::SleepFmcw;
-                    snap.sleep = sleep_proc.latest.clone();
+                    snap.mode = EngineMode::NightMotion;
+                    snap.night_motion = night_proc.latest.clone();
                     snap.pulse_seq = pulse_seq;
                 }
             }
@@ -908,6 +1239,66 @@ mod android_audio {
             }
         }
         (AudioApi::Unspecified, SharingMode::Shared, InputPreset::VoiceRecognition)
+    }
+
+    pub fn probe_hardware_capabilities() -> [i32; 9] {
+        let mut caps = [0i32; 9];
+        for (slot, rate) in [48_000i32, 96_000, 192_000].iter().enumerate() {
+            let in_ok = AudioStreamBuilder::default()
+                .set_input()
+                .set_audio_api(AudioApi::AAudio)
+                .set_performance_mode(PerformanceMode::LowLatency)
+                .set_input_preset(InputPreset::Unprocessed)
+                .set_sample_rate(*rate)
+                .set_f32()
+                .set_mono()
+                .open_stream()
+                .map(|mut s| {
+                    let ok = s.get_sample_rate() == *rate;
+                    if slot == 0 {
+                        caps[6] = if AudioStreamSafe::get_audio_api(&s) == AudioApi::AAudio { 1 } else { 0 };
+                        caps[7] = s.get_frames_per_burst();
+                        caps[8] = s.get_sample_rate();
+                        caps[3] = if s.get_sharing_mode() == SharingMode::Exclusive { 1 } else { 0 };
+                    }
+                    let _ = s.close();
+                    ok
+                })
+                .unwrap_or(false);
+            let out_ok = AudioStreamBuilder::default()
+                .set_output()
+                .set_audio_api(AudioApi::AAudio)
+                .set_performance_mode(PerformanceMode::LowLatency)
+                .set_sample_rate(*rate)
+                .set_f32()
+                .set_stereo()
+                .open_stream()
+                .map(|mut s| {
+                    let ok = s.get_sample_rate() == *rate;
+                    if slot == 0 && s.get_sharing_mode() == SharingMode::Exclusive {
+                        caps[4] = 1;
+                    }
+                    let _ = s.close();
+                    ok
+                })
+                .unwrap_or(false);
+            caps[slot] = if in_ok && out_ok { 1 } else { 0 };
+        }
+        caps[5] = AudioStreamBuilder::default()
+            .set_input()
+            .set_audio_api(AudioApi::AAudio)
+            .set_sample_rate(48_000)
+            .set_f32()
+            .set_stereo()
+            .open_stream()
+            .map(|mut s| {
+                let ch = s.get_channel_count();
+                let _ = s.close();
+                ch >= 2
+            })
+            .map(|b| if b { 1 } else { 0 })
+            .unwrap_or(0);
+        caps
     }
 
     pub fn run_audio_supervisor(
@@ -1150,76 +1541,77 @@ mod tests {
     }
 
     #[test]
-    fn test_sleep_fmcw_bpm_and_apnea() {
+    fn test_night_motion_and_burst_detection() {
         let fs = 48_000.0;
-        let mut proc = SleepFmcwProcessor::new(fs);
+        let mut proc = NightMotionProcessor::new(fs);
         proc.configure(fs, 18_000.0, 20_000.0, false, 40.0);
 
         let sweep = generate_log_chirp(fs, 18_000.0, 20_000.0, 40.0);
         let sweep_n = sweep.len();
-        // Build quadrature-shifted sweep (+90 deg via cosine chirp) for physically exact carrier phase shift.
-        let sweep_quad: Vec<f32> = {
-            let n = sweep_n;
-            let dur_s = n as f32 / fs;
-            let f0 = 18_000.0f32;
-            let f1 = 20_000.0f32;
-            let ratio = f1 / f0;
-            let ln_ratio = ratio.ln();
-            let win = crate::dsp::hann_window(n);
-            (0..n)
-                .map(|i| {
+        let lag_wall = ((2.0 * 1.15 * fs) / SPEED_OF_SOUND_MPS).round() as usize;
+        let lag_body = ((2.0 * 0.72 * fs) / SPEED_OF_SOUND_MPS).round() as usize;
+
+        // 1. Static quiet baseline (3 seconds) -> zero motion spikes.
+        for _ in 0..75 {
+            let mut rx = vec![0.0f32; sweep_n];
+            for i in 0..sweep_n {
+                rx[i] += 0.7 * sweep[i];
+                if i >= lag_wall {
+                    rx[i] += 0.22 * sweep[i - lag_wall];
+                }
+            }
+            proc.push_rx_samples(&rx);
+        }
+
+        // 2. Gross positional displacement + audible room sound burst (1 kHz transient).
+        let mut saw_motion_spike = false;
+        let mut saw_burst = false;
+        for m in 0..60 {
+            let mut rx = vec![0.0f32; sweep_n];
+            let shift = ((m as f32 * 0.4).sin() * 14.0).round() as isize;
+            for i in 0..sweep_n {
+                rx[i] += 0.7 * sweep[i];
+                if i >= lag_wall {
+                    rx[i] += 0.22 * sweep[i - lag_wall];
+                }
+                let idx = i as isize - lag_body as isize - shift;
+                if idx >= 0 && (idx as usize) < sweep_n {
+                    rx[i] += 0.28 * sweep[idx as usize];
+                }
+                if m >= 12 && m < 18 {
                     let t = i as f32 / fs;
-                    let phase = 2.0 * PI * f0 * dur_s * (ratio.powf(t / dur_s) - 1.0) / ln_ratio;
-                    phase.cos() * win[i]
-                })
-                .collect()
-        };
-
-        let lag_wall = ((2.0 * 1.05 * fs) / SPEED_OF_SOUND_MPS).round() as usize;
-        let lag_chest = ((2.0 * 0.65 * fs) / SPEED_OF_SOUND_MPS).round() as usize;
-        let lambda = SPEED_OF_SOUND_MPS / 19_000.0;
-
-        // Simulate 16 seconds of 15 BPM (0.25 Hz) breathing (2 mm amplitude) + static wall.
-        let total_sweeps = 400; // 16 s at 25 Hz
-        for m in 0..total_sweeps {
-            let t = m as f32 * 0.040;
-            let disp_m = 0.002 * (2.0 * PI * 0.25 * t).sin();
-            let phase_shift = 4.0 * PI * disp_m / lambda;
-            let c_phi = phase_shift.cos();
-            let s_phi = phase_shift.sin();
-            let mut rx = vec![0.0f32; sweep_n];
-            for i in 0..sweep_n {
-                rx[i] += 0.8 * sweep[i];
-                if i >= lag_wall {
-                    rx[i] += 0.25 * sweep[i - lag_wall];
-                }
-                if i >= lag_chest {
-                    let idx = i - lag_chest;
-                    rx[i] += 0.14 * (c_phi * sweep[idx] + s_phi * sweep_quad[idx]);
+                    rx[i] += 0.25 * (2.0 * PI * 900.0 * t).sin();
                 }
             }
             proc.push_rx_samples(&rx);
-        }
-
-        assert!(proc.latest.bpm >= 10.0 && proc.latest.bpm <= 22.0, "bpm={}", proc.latest.bpm);
-        assert!(!proc.latest.apnea_alert);
-
-        // Now freeze chest stationary in place for 14 seconds (apnea breath-hold) -> expect >10s apnea alert!
-        for _ in 0..350 {
-            let mut rx = vec![0.0f32; sweep_n];
-            for i in 0..sweep_n {
-                rx[i] += 0.8 * sweep[i];
-                if i >= lag_wall {
-                    rx[i] += 0.25 * sweep[i - lag_wall];
-                }
-                if i >= lag_chest {
-                    rx[i] += 0.14 * sweep[i - lag_chest];
-                }
+            if proc.latest.gross_motion_spike {
+                saw_motion_spike = true;
             }
-            proc.push_rx_samples(&rx);
+            if proc.latest.nocturnal_burst_count >= 1 {
+                saw_burst = true;
+            }
         }
-        assert!(proc.latest.apnea_alert, "Expected apnea alert after 12s flatline");
-        assert!(proc.latest.apnea_count >= 1);
+
+        assert!(saw_motion_spike || proc.latest.motion_event_count >= 1);
+        assert!(saw_burst, "Expected audible transient burst count >= 1");
+    }
+
+    #[test]
+    fn test_deeproom_28x5_and_elf_12x48_spectrograms() {
+        let fs = 48_000.0;
+        let mut proc = ChirpSonarProcessor::new(fs);
+        proc.set_environment(true, 24.0);
+        assert!((proc.speed_of_sound - 345.844).abs() < 0.05);
+        let pulse = proc.chirp_waveform().to_vec();
+        let lag = ((2.0 * 1.10 * fs) / proc.speed_of_sound).round() as usize;
+        let mut rx = vec![0.0f32; CHIRP_FFT_SIZE];
+        for (i, &c) in pulse.iter().enumerate() {
+            rx[512 + i] += c;
+            rx[512 + lag + i] += 0.45 * c;
+        }
+        let out = proc.process_window(&rx);
+        assert!(out.deeproom_spec.iter().any(|&v| v > 0.1));
+        assert!(out.elf_spec.iter().any(|&v| v > 0.2));
     }
 
     #[test]

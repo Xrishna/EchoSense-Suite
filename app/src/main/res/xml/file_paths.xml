@@ -2,4 +2,5 @@
 <paths>
     <files-path name="slam_exports" path="slam_exports/" />
     <files-path name="wav_exports" path="wav_exports/" />
+    <cache-path name="ir_exports" path="ir_exports/" />
 </paths>

@@ -1,4 +1,4 @@
-name: Build EchoSense Suite (ARM64 + 16KB Alignment)
+name: EchoSense Ultimate CI (16KB ARM64 + Dual APKs)
 
 on:
   push:
@@ -33,7 +33,7 @@ jobs:
         with:
           tool: cargo-ndk
 
-      - name: Run Rust DSP Unit Tests
+      - name: Run Rust DSP, CertiAPT & Acoustics Tests
         working-directory: rust
         run: cargo test --lib -- --nocapture
 
@@ -58,6 +58,24 @@ jobs:
             fi
           done
 
+      - name: Install Filament v1.81.0 matc & Compile .mat Shaders
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/filament_tools app/src/main/assets/materials
+          curl -fsSL -o /tmp/filament.tgz \
+            https://github.com/google/filament/releases/download/v1.81.0/filament-v1.81.0-linux.tgz
+          tar -xzf /tmp/filament.tgz -C /tmp/filament_tools
+          MATC=$(find /tmp/filament_tools -name "matc" -type f | head -n 1)
+          test -x "$MATC"
+          if compgen -G "app/src/main/materials/*.mat" > /dev/null; then
+            for mat in app/src/main/materials/*.mat; do
+              base=$(basename "$mat" .mat)
+              "$MATC" -a opengl -p mobile -o "app/src/main/assets/materials/${base}.filamat" "$mat"
+            done
+          else
+            echo "No .mat shaders present yet (Phase 5 will add PBR/Matrix .mat materials)."
+          fi
+
       - name: Set up Gradle 8.13
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -70,25 +88,39 @@ jobs:
             https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
           test -s app/src/main/assets/hand_landmarker.task
 
-      - name: Run Kotlin Unit Tests & Assemble Release APK
+      - name: Run Kotlin Unit Tests & Assemble Dual APKs (Debug + Release)
         run: |
           gradle testDebugUnitTest -PskipRustBuild=true --stacktrace
-          gradle assembleRelease -PskipRustBuild=true --stacktrace
+          gradle assembleDebug assembleRelease -PskipRustBuild=true --stacktrace
 
-      - name: Verify 16 KB APK ZipAlign & All Bundled ARM64 .so Alignments
+      - name: Verify 16 KB ZipAlign & Bundled ARM64 .so Alignments (Debug & Release)
         run: |
           set -euo pipefail
-          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
           ZIPALIGN=$(find "${ANDROID_HOME}/build-tools" -name "zipalign" | sort -V | tail -n 1)
-          "${ZIPALIGN}" -c -P 16 -v 4 "${APK_PATH}" | tail -n 15
-          rm -rf /tmp/apk_so && mkdir -p /tmp/apk_so
-          unzip -q -o "${APK_PATH}" "lib/arm64-v8a/*.so" -d /tmp/apk_so
-          for sofile in /tmp/apk_so/lib/arm64-v8a/*.so; do
-            for align in $(readelf -lW "$sofile" | awk '/LOAD/ {print $NF}'); do
-              DEC=$((align))
-              if [ "$DEC" -lt 16384 ] || [ $((DEC % 16384)) -ne 0 ]; then
-                echo "ERROR: $(basename "$sofile") has LOAD alignment $align (< 0x4000)!"
-                exit 1
-              fi
+          for variant in debug release; do
+            APK_PATH=$(find "app/build/outputs/apk/${variant}" -name "*.apk" ! -name "*-unsigned.apk" | head -n 1)
+            test -f "${APK_PATH}"
+            echo "Checking ${variant} APK: ${APK_PATH}"
+            "${ZIPALIGN}" -c -P 16 -v 4 "${APK_PATH}" | tail -n 10
+            rm -rf "/tmp/apk_so_${variant}" && mkdir -p "/tmp/apk_so_${variant}"
+            unzip -q -o "${APK_PATH}" "lib/arm64-v8a/*.so" -d "/tmp/apk_so_${variant}"
+            for sofile in /tmp/apk_so_${variant}/lib/arm64-v8a/*.so; do
+              for align in $(readelf -lW "$sofile" | awk '/LOAD/ {print $NF}'); do
+                DEC=$((align))
+                if [ "$DEC" -lt 16384 ] || [ $((DEC % 16384)) -ne 0 ]; then
+                  echo "ERROR: $(basename "$sofile") in ${variant} has LOAD alignment $align (< 0x4000)!"
+                  exit 1
+                fi
+              done
             done
           done
+
+      - name: Upload Dual APK Artifacts (Debug & Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: echosense-ultimate-apks
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/*.apk
+            !app/build/outputs/apk/**/*-unsigned.apk
+          if-no-files-found: error

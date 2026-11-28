@@ -89,6 +89,11 @@ class CompactSpotMap(
             return FloatArray(vec.size) { i -> vec[i] * inv }
         }
 
+        private val jsonCodec = Json {
+            ignoreUnknownKeys = true
+            prettyPrint = false
+        }
+
         fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
             val n = minOf(a.size, b.size)
             var dot = 0f
@@ -157,7 +162,7 @@ class CompactSpotMap(
         }
 
         private fun decodeJson(text: String): CompactSpotMap {
-            val parsed = Json { ignoreUnknownKeys = true }.decodeFromString<SpotMapJson>(text)
+            val parsed = jsonCodec.decodeFromString<SpotMapJson>(text)
             require(parsed.embeddingDim == ELF_EMBEDDING_DIM) {
                 "Expected ${ELF_EMBEDDING_DIM}-D ELF embeddings, got ${parsed.embeddingDim}"
             }
@@ -223,7 +228,7 @@ class CompactSpotMap(
                 SpotAnchorJson(it.id, it.wallIndex, it.xM, it.yM, it.yawDeg, it.embedding.toList())
             },
         )
-        return Json { prettyPrint = false }.encodeToString(dto)
+        return jsonCodec.encodeToString(dto)
     }
 
     fun localizeOneShot(queryEmbedding: FloatArray, topK: Int = 3): LocalisationEstimate? {

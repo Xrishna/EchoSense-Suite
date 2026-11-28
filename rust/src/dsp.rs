@@ -5,7 +5,18 @@ use std::sync::Arc;
 pub const SPEED_OF_SOUND_MPS: f32 = 343.0;
 pub const CHIRP_FFT_SIZE: usize = 8192;
 pub const PDP_BINS: usize = 200;
+pub const DEEPROOM_BINS: usize = 28;
+pub const DEEPROOM_FRAMES: usize = 5;
+pub const DEEPROOM_SPEC_LEN: usize = DEEPROOM_BINS * DEEPROOM_FRAMES;
+pub const ELF_SPEC_ROWS: usize = 12;
+pub const ELF_SPEC_COLS: usize = 48;
+pub const ELF_SPEC_LEN: usize = ELF_SPEC_ROWS * ELF_SPEC_COLS;
 pub const TRACE_48K_LEN: usize = 1120; // ~4.0 m two-way window at 48 kHz (2 * 4.0 * 48000 / 343)
+
+#[inline]
+pub fn speed_of_sound_mps(temp_c: f32) -> f32 {
+    331.3 + 0.606 * temp_c.clamp(-15.0, 55.0)
+}
 pub const ENVELOPE_MIN_M: f32 = 0.0;
 pub const ENVELOPE_MAX_M: f32 = 4.0;
 pub const PDP_MIN_M: f32 = 0.25;
@@ -32,6 +43,8 @@ pub struct ChirpOutput {
     pub noise_rms: f32,
     pub envelope_bins: [f32; PDP_BINS],
     pub pdp_bins: [f32; PDP_BINS],
+    pub deeproom_spec: [f32; DEEPROOM_SPEC_LEN],
+    pub elf_spec: [f32; ELF_SPEC_LEN],
     pub top_peaks: [ReflectorPeak; 3],
 }
 
@@ -44,6 +57,8 @@ impl Default for ChirpOutput {
             noise_rms: 0.0,
             envelope_bins: [0.0; PDP_BINS],
             pdp_bins: [0.0; PDP_BINS],
+            deeproom_spec: [0.0; DEEPROOM_SPEC_LEN],
+            elf_spec: [0.0; ELF_SPEC_LEN],
             top_peaks: [ReflectorPeak::default(); 3],
         }
     }
@@ -120,6 +135,41 @@ impl Biquad {
         }
     }
 
+    pub fn peaking(fs: f32, fc: f32, q: f32, gain_db: f32) -> Self {
+        let fc = fc.clamp(20.0, fs * 0.48);
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * fc / fs;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.2));
+        let a0 = 1.0 + alpha / a;
+        Self {
+            b0: (1.0 + alpha * a) / a0,
+            b1: (-2.0 * cos_w0) / a0,
+            b2: (1.0 - alpha * a) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha / a) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    pub fn notch(fs: f32, fc: f32, q: f32) -> Self {
+        let fc = fc.clamp(20.0, fs * 0.48);
+        let w0 = 2.0 * PI * fc / fs;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.2));
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: 1.0 / a0,
+            b1: (-2.0 * cos_w0) / a0,
+            b2: 1.0 / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
     pub fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
@@ -141,6 +191,15 @@ pub fn hann_window(len: usize) -> Vec<f32> {
     let denom = (len - 1) as f32;
     (0..len)
         .map(|n| 0.5 * (1.0 - (2.0 * PI * n as f32 / denom).cos()))
+        .collect()
+}
+
+pub fn generate_deeproom_pulse(sample_rate: f32, center_hz: f32, duration_ms: f32) -> Vec<f32> {
+    let n = ((sample_rate * duration_ms.clamp(1.0, 4.0) / 1000.0).round() as usize).max(16);
+    let win = hann_window(n);
+    let fc = center_hz.clamp(10_000.0, sample_rate * 0.47);
+    (0..n)
+        .map(|i| (2.0 * PI * fc * (i as f32 / sample_rate)).sin() * win[i])
         .collect()
 }
 
@@ -198,16 +257,24 @@ pub struct ChirpSonarProcessor {
     pub interval_ms: f32,
     pub clutter_threshold: f32,
     pub echo_gain: f32,
+    pub use_deeproom_pulse: bool,
+    pub ambient_temp_c: f32,
+    pub speed_of_sound: f32,
 
     chirp_samples: Vec<f32>,
     ref_conj_fft: Vec<Complex<f32>>,
     band_mask: Vec<bool>,
     fft_fwd: Arc<dyn Fft<f32>>,
     fft_inv: Arc<dyn Fft<f32>>,
+    stft_fft: Arc<dyn Fft<f32>>,
+    stft_window: Vec<f32>,
+    stft_buf: Vec<Complex<f32>>,
     scratch_buf: Vec<Complex<f32>>,
     envelope_buf: Vec<f32>,
     latest_ir_48k: Vec<f32>,
     latest_rx_48k: Vec<f32>,
+    deeproom_hist: [[f32; DEEPROOM_BINS]; DEEPROOM_FRAMES],
+    deeproom_cursor: usize,
     locked_direct_idx: Option<usize>,
 }
 
@@ -216,6 +283,7 @@ impl ChirpSonarProcessor {
         let mut planner = FftPlanner::<f32>::new();
         let fft_fwd = planner.plan_fft_forward(CHIRP_FFT_SIZE);
         let fft_inv = planner.plan_fft_inverse(CHIRP_FFT_SIZE);
+        let stft_fft = planner.plan_fft_forward(128);
 
         let mut processor = Self {
             sample_rate,
@@ -225,19 +293,42 @@ impl ChirpSonarProcessor {
             interval_ms: 100.0,
             clutter_threshold: 0.15,
             echo_gain: 0.12,
+            use_deeproom_pulse: false,
+            ambient_temp_c: 19.3,
+            speed_of_sound: SPEED_OF_SOUND_MPS,
             chirp_samples: Vec::new(),
             ref_conj_fft: vec![Complex::new(0.0, 0.0); CHIRP_FFT_SIZE],
             band_mask: vec![false; CHIRP_FFT_SIZE],
             fft_fwd,
             fft_inv,
+            stft_fft,
+            stft_window: hann_window(128),
+            stft_buf: vec![Complex::new(0.0, 0.0); 128],
             scratch_buf: vec![Complex::new(0.0, 0.0); CHIRP_FFT_SIZE],
             envelope_buf: vec![0.0; CHIRP_FFT_SIZE],
             latest_ir_48k: vec![0.0; TRACE_48K_LEN],
             latest_rx_48k: vec![0.0; TRACE_48K_LEN],
+            deeproom_hist: [[0.0; DEEPROOM_BINS]; DEEPROOM_FRAMES],
+            deeproom_cursor: 0,
             locked_direct_idx: None,
         };
         processor.rebuild_reference();
         processor
+    }
+
+    pub fn set_environment(&mut self, use_deeproom_pulse: bool, ambient_temp_c: f32) {
+        let pulse_changed = self.use_deeproom_pulse != use_deeproom_pulse;
+        self.use_deeproom_pulse = use_deeproom_pulse;
+        self.ambient_temp_c = ambient_temp_c.clamp(-15.0, 55.0);
+        self.speed_of_sound = if (self.ambient_temp_c - 19.3).abs() < 0.05 {
+            SPEED_OF_SOUND_MPS
+        } else {
+            speed_of_sound_mps(self.ambient_temp_c)
+        };
+        if pulse_changed {
+            self.rebuild_reference();
+            self.locked_direct_idx = None;
+        }
     }
 
     pub fn configure(
@@ -290,12 +381,16 @@ impl ChirpSonarProcessor {
     }
 
     fn rebuild_reference(&mut self) {
-        self.chirp_samples = generate_log_chirp(
-            self.sample_rate,
-            self.low_hz,
-            self.high_hz,
-            self.duration_ms,
-        );
+        self.chirp_samples = if self.use_deeproom_pulse {
+            generate_deeproom_pulse(self.sample_rate, self.high_hz.min(20_000.0), 2.0)
+        } else {
+            generate_log_chirp(
+                self.sample_rate,
+                self.low_hz,
+                self.high_hz,
+                self.duration_ms,
+            )
+        };
 
         let energy: f32 = self.chirp_samples.iter().map(|&s| s * s).sum::<f32>().max(1e-6);
         let norm_scale = 1.0 / energy;
@@ -433,8 +528,8 @@ impl ChirpSonarProcessor {
             let d0 = ENVELOPE_MIN_M + (b as f32 / PDP_BINS as f32) * (ENVELOPE_MAX_M - ENVELOPE_MIN_M);
             let d1 = ENVELOPE_MIN_M
                 + ((b + 1) as f32 / PDP_BINS as f32) * (ENVELOPE_MAX_M - ENVELOPE_MIN_M);
-            let s0 = (2.0 * d0 * self.sample_rate / SPEED_OF_SOUND_MPS).floor() as usize;
-            let s1 = (2.0 * d1 * self.sample_rate / SPEED_OF_SOUND_MPS).ceil() as usize;
+            let s0 = (2.0 * d0 * self.sample_rate / self.speed_of_sound).floor() as usize;
+            let s1 = (2.0 * d1 * self.sample_rate / self.speed_of_sound).ceil() as usize;
             let mut max_env = 0.0f32;
             for lag in s0..=s1 {
                 let idx = direct_idx + lag;
@@ -457,8 +552,8 @@ impl ChirpSonarProcessor {
         for b in 0..PDP_BINS {
             let d0 = PDP_MIN_M + (b as f32 / PDP_BINS as f32) * (PDP_MAX_M - PDP_MIN_M);
             let d1 = PDP_MIN_M + ((b + 1) as f32 / PDP_BINS as f32) * (PDP_MAX_M - PDP_MIN_M);
-            let s0 = (2.0 * d0 * self.sample_rate / SPEED_OF_SOUND_MPS).floor() as usize;
-            let s1 = (2.0 * d1 * self.sample_rate / SPEED_OF_SOUND_MPS).ceil() as usize;
+            let s0 = (2.0 * d0 * self.sample_rate / self.speed_of_sound).floor() as usize;
+            let s1 = (2.0 * d1 * self.sample_rate / self.speed_of_sound).ceil() as usize;
             let mut max_env = 0.0f32;
             for lag in s0..=s1 {
                 let idx = direct_idx + lag;
@@ -473,7 +568,52 @@ impl ChirpSonarProcessor {
             pdp_bins[b] = if val >= self.clutter_threshold { val } else { 0.0 };
         }
 
-        let top_peaks = extract_top_reflectors(&pdp_raw, self.clutter_threshold);
+        let top_peaks = extract_top_reflectors(&pdp_raw, self.clutter_threshold, self.speed_of_sound);
+
+        // Downsample 200-bin PDP into 28 DeepRoom range bins and roll 5-frame history (28x5 = 140).
+        let mut frame28 = [0.0f32; DEEPROOM_BINS];
+        for (idx28, slot) in frame28.iter_mut().enumerate() {
+            let start = (idx28 * PDP_BINS) / DEEPROOM_BINS;
+            let end = (((idx28 + 1) * PDP_BINS) / DEEPROOM_BINS).max(start + 1).min(PDP_BINS);
+            let max_v = pdp_raw[start..end].iter().copied().fold(0.0f32, f32::max);
+            *slot = (1.0 + max_v * 9.0).log10() / 1.0; // normalized log amplitude [0, 1]
+        }
+        self.deeproom_hist[self.deeproom_cursor] = frame28;
+        self.deeproom_cursor = (self.deeproom_cursor + 1) % DEEPROOM_FRAMES;
+        let mut deeproom_spec = [0.0f32; DEEPROOM_SPEC_LEN];
+        for f in 0..DEEPROOM_FRAMES {
+            let src_idx = (self.deeproom_cursor + f) % DEEPROOM_FRAMES;
+            let base = f * DEEPROOM_BINS;
+            deeproom_spec[base..base + DEEPROOM_BINS].copy_from_slice(&self.deeproom_hist[src_idx]);
+        }
+
+        // Compute 12x48 ELF STFT spectrogram over latest 48 kHz echo trace window (128-pt FFT).
+        let mut elf_spec = [0.0f32; ELF_SPEC_LEN];
+        let bin_hz = self.sample_rate / 128.0;
+        let row_lo_hz = self.low_hz.min(14_000.0);
+        let row_hi_hz = self.high_hz.max(row_lo_hz + 1000.0).min(self.sample_rate * 0.49);
+        let max_col_start = TRACE_48K_LEN.saturating_sub(128);
+        let mut max_elf = 1e-6f32;
+        for col in 0..ELF_SPEC_COLS {
+            let start = (col * max_col_start) / (ELF_SPEC_COLS - 1).max(1);
+            for i in 0..128 {
+                let s = self.latest_rx_48k.get(start + i).copied().unwrap_or(0.0);
+                self.stft_buf[i] = Complex::new(s * self.stft_window[i], 0.0);
+            }
+            self.stft_fft.process(&mut self.stft_buf);
+            for row in 0..ELF_SPEC_ROWS {
+                let freq = row_lo_hz + (row as f32 / (ELF_SPEC_ROWS - 1) as f32) * (row_hi_hz - row_lo_hz);
+                let k = ((freq / bin_hz).round() as usize).clamp(1, 63);
+                let c0 = self.stft_buf[k];
+                let mag = (c0.re * c0.re + c0.im * c0.im).sqrt();
+                elf_spec[row * ELF_SPEC_COLS + col] = mag;
+                max_elf = max_elf.max(mag);
+            }
+        }
+        let inv_elf = 1.0 / max_elf;
+        for v in &mut elf_spec {
+            *v = ((*v * inv_elf) * 9.0 + 1.0).log10().clamp(0.0, 1.0);
+        }
 
         ChirpOutput {
             direct_idx,
@@ -482,12 +622,14 @@ impl ChirpSonarProcessor {
             noise_rms,
             envelope_bins,
             pdp_bins,
+            deeproom_spec,
+            elf_spec,
             top_peaks,
         }
     }
 }
 
-fn extract_top_reflectors(pdp: &[f32; PDP_BINS], threshold: f32) -> [ReflectorPeak; 3] {
+fn extract_top_reflectors(pdp: &[f32; PDP_BINS], threshold: f32, _c: f32) -> [ReflectorPeak; 3] {
     let mut candidates: Vec<(usize, f32)> = Vec::new();
     for i in 1..(PDP_BINS - 1) {
         let v = pdp[i];

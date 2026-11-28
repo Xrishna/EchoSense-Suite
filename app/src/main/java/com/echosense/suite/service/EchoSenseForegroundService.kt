@@ -54,7 +54,7 @@ import kotlinx.coroutines.launch
 enum class ForegroundSensingRole {
     IDLE,
     AIR_GESTURES,
-    SLEEP_MONITOR,
+    NIGHT_MOTION,
 }
 
 data class GestureEventLog(
@@ -74,7 +74,7 @@ data class GestureServiceState(
     val mediaState: ActiveMediaState = ActiveMediaState(),
     val visionTelemetry: VisionFrameTelemetry = VisionFrameTelemetry(),
     val dopplerTelemetry: TelemetrySnapshot = TelemetrySnapshot(),
-    val sleepTelemetry: TelemetrySnapshot = TelemetrySnapshot(),
+    val nightTelemetry: TelemetrySnapshot = TelemetrySnapshot(),
     val recentEvents: List<GestureEventLog> = emptyList(),
     val statusBanner: String = "Idle",
 )
@@ -84,11 +84,11 @@ class EchoSenseForegroundService : LifecycleService() {
     companion object {
         const val ACTION_START = "com.echosense.suite.action.START_GESTURES"
         const val ACTION_STOP = "com.echosense.suite.action.STOP_GESTURES"
-        const val ACTION_START_SLEEP = "com.echosense.suite.action.START_SLEEP_FMCW"
-        const val ACTION_STOP_SLEEP = "com.echosense.suite.action.STOP_SLEEP_FMCW"
-        const val EXTRA_SLEEP_USE_CW = "extra_sleep_use_cw"
-        const val EXTRA_SLEEP_LOW_HZ = "extra_sleep_low_hz"
-        const val EXTRA_SLEEP_HIGH_HZ = "extra_sleep_high_hz"
+        const val ACTION_START_NIGHT_MOTION = "com.echosense.suite.action.START_NIGHT_MOTION"
+        const val ACTION_STOP_NIGHT_MOTION = "com.echosense.suite.action.STOP_NIGHT_MOTION"
+        const val EXTRA_NIGHT_USE_CW = "extra_night_use_cw"
+        const val EXTRA_NIGHT_LOW_HZ = "extra_night_low_hz"
+        const val EXTRA_NIGHT_HIGH_HZ = "extra_night_high_hz"
         const val ACTION_TEST_HUD = "com.echosense.suite.action.TEST_HUD"
 
         private const val CHANNEL_ID = "echosense_sensing_channel"
@@ -111,24 +111,24 @@ class EchoSenseForegroundService : LifecycleService() {
             context.startService(intent)
         }
 
-        fun startSleepMonitor(
+        fun startNightMotionMonitor(
             context: Context,
             lowHz: Float = 18_000f,
             highHz: Float = 20_000f,
             useCwMode: Boolean = false,
         ) {
             val intent = Intent(context, EchoSenseForegroundService::class.java).apply {
-                action = ACTION_START_SLEEP
-                putExtra(EXTRA_SLEEP_LOW_HZ, lowHz)
-                putExtra(EXTRA_SLEEP_HIGH_HZ, highHz)
-                putExtra(EXTRA_SLEEP_USE_CW, useCwMode)
+                action = ACTION_START_NIGHT_MOTION
+                putExtra(EXTRA_NIGHT_LOW_HZ, lowHz)
+                putExtra(EXTRA_NIGHT_HIGH_HZ, highHz)
+                putExtra(EXTRA_NIGHT_USE_CW, useCwMode)
             }
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun stopSleepMonitor(context: Context) {
+        fun stopNightMotionMonitor(context: Context) {
             val intent = Intent(context, EchoSenseForegroundService::class.java).apply {
-                action = ACTION_STOP_SLEEP
+                action = ACTION_STOP_NIGHT_MOTION
             }
             context.startService(intent)
         }
@@ -165,7 +165,7 @@ class EchoSenseForegroundService : LifecycleService() {
     @Volatile
     private var currentModality = SensorModality.STANDBY
     private var loopJob: Job? = null
-    private var sleepJob: Job? = null
+    private var nightMotionJob: Job? = null
     private var lastDisplayRotation = -1
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
@@ -230,21 +230,21 @@ class EchoSenseForegroundService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
-            ACTION_STOP, ACTION_STOP_SLEEP -> {
+            ACTION_STOP, ACTION_STOP_NIGHT_MOTION -> {
                 shutdownSensing()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_START_SLEEP -> {
-                val lowHz = intent.getFloatExtra(EXTRA_SLEEP_LOW_HZ, 18_000f)
-                val highHz = intent.getFloatExtra(EXTRA_SLEEP_HIGH_HZ, 20_000f)
-                val useCw = intent.getBooleanExtra(EXTRA_SLEEP_USE_CW, false)
+            ACTION_START_NIGHT_MOTION -> {
+                val lowHz = intent.getFloatExtra(EXTRA_NIGHT_LOW_HZ, 18_000f)
+                val highHz = intent.getFloatExtra(EXTRA_NIGHT_HIGH_HZ, 20_000f)
+                val useCw = intent.getBooleanExtra(EXTRA_NIGHT_USE_CW, false)
                 if (!promoteToForeground(micOnly = true)) {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                startSleepSensing(lowHz, highHz, useCw)
+                startNightMotionSensing(lowHz, highHz, useCw)
             }
             ACTION_TEST_HUD -> {
                 hudOverlay.show("SCRUB +0:35", "HUD Preview", ClutchPhase.SCRUBBING)
@@ -261,7 +261,7 @@ class EchoSenseForegroundService : LifecycleService() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                stopSleepLoopOnly()
+                stopNightMotionLoopOnly()
                 currentRole = ForegroundSensingRole.AIR_GESTURES
                 _serviceState.update { it.copy(serviceRunning = true, role = ForegroundSensingRole.AIR_GESTURES) }
                 startFusionLoop()
@@ -299,7 +299,7 @@ class EchoSenseForegroundService : LifecycleService() {
         }
 
         val notification = buildNotification(
-            if (micOnly) "Contactless Sleep Monitor active..." else "Initializing dual-sensor air gestures...",
+            if (micOnly) "Nighttime Motion Companion active..." else "Initializing dual-sensor air gestures...",
         )
         return runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -319,23 +319,23 @@ class EchoSenseForegroundService : LifecycleService() {
         }
     }
 
-    private fun stopSleepLoopOnly() {
-        sleepJob?.cancel()
-        sleepJob = null
+    private fun stopNightMotionLoopOnly() {
+        nightMotionJob?.cancel()
+        nightMotionJob = null
     }
 
-    private fun startSleepSensing(lowHz: Float, highHz: Float, useCw: Boolean) {
+    private fun startNightMotionSensing(lowHz: Float, highHz: Float, useCw: Boolean) {
         synchronized(modalityLock) {
             loopJob?.cancel()
             loopJob = null
-            sleepJob?.cancel()
+            nightMotionJob?.cancel()
             roiHandTracker.stop()
             hudOverlay.hide()
             stateMachine.reset()
             currentModality = SensorModality.STANDBY
-            currentRole = ForegroundSensingRole.SLEEP_MONITOR
+            currentRole = ForegroundSensingRole.NIGHT_MOTION
 
-            AcousticCoreBridge.configureSleep(
+            AcousticCoreBridge.configureNightMotion(
                 lowHz = lowHz,
                 highHz = highHz,
                 useCwMode = useCw,
@@ -346,26 +346,26 @@ class EchoSenseForegroundService : LifecycleService() {
                 ?.coerceIn(16_000, 96_000)
                 ?: 48_000
             AcousticCoreBridge.startEngine(
-                mode = EngineMode.SLEEP_FMCW,
+                mode = EngineMode.NIGHT_MOTION,
                 sampleRateHz = rate,
                 outputGain = currentCalibration.outputGain.coerceAtMost(0.45f),
             )
-            val label = if (useCw) "20 kHz CW Sleep Monitor" else "18–20 kHz FMCW Sleep Monitor"
+            val label = if (useCw) "20 kHz CW Night Motion" else "18–20 kHz FMCW Night Motion"
             _serviceState.update {
                 it.copy(
                     serviceRunning = true,
-                    role = ForegroundSensingRole.SLEEP_MONITOR,
+                    role = ForegroundSensingRole.NIGHT_MOTION,
                     activeModality = SensorModality.STANDBY,
-                    statusBanner = "$label running in background",
+                    statusBanner = "$label running in background (no vitals)",
                 )
             }
             notificationManager.notify(NOTIFICATION_ID, buildNotification(label))
 
-            sleepJob = lifecycleScope.launch(Dispatchers.Default) {
-                while (isActive && currentRole == ForegroundSensingRole.SLEEP_MONITOR) {
+            nightMotionJob = lifecycleScope.launch(Dispatchers.Default) {
+                while (isActive && currentRole == ForegroundSensingRole.NIGHT_MOTION) {
                     val snap = AcousticCoreBridge.pollTelemetry(scratchTelemetry)
                     if (snap != null) {
-                        _serviceState.update { it.copy(sleepTelemetry = snap) }
+                        _serviceState.update { it.copy(nightTelemetry = snap) }
                     }
                     delay(40L)
                 }
@@ -578,8 +578,8 @@ class EchoSenseForegroundService : LifecycleService() {
     private fun shutdownSensing() {
         loopJob?.cancel()
         loopJob = null
-        sleepJob?.cancel()
-        sleepJob = null
+        nightMotionJob?.cancel()
+        nightMotionJob = null
         currentRole = ForegroundSensingRole.IDLE
         currentModality = SensorModality.STANDBY
         stateMachine.reset()

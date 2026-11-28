@@ -47,10 +47,11 @@ class MediaControlDispatcher(private val context: Context) {
 
             is GestureAction.PreviousOrSeekBack -> {
                 if (action.isVideo) {
-                    val supportsSeek = playbackState != null &&
-                        (playbackState.actions and PlaybackState.ACTION_SEEK_TO) != 0L
-                    if (controls != null && supportsSeek) {
-                        val target = (playbackState!!.position - 10_000L).coerceAtLeast(0L)
+                    val state = playbackState
+                    val supportsSeek = state != null &&
+                        (state.actions and PlaybackState.ACTION_SEEK_TO) != 0L
+                    if (controls != null && supportsSeek && state != null) {
+                        val target = (state.position - 10_000L).coerceAtLeast(0L)
                         controls.seekTo(target)
                         "-10s"
                     } else if (accessibilityFallbackEnabled &&
@@ -69,11 +70,12 @@ class MediaControlDispatcher(private val context: Context) {
 
             is GestureAction.NextOrSeekForward -> {
                 if (action.isVideo) {
-                    val supportsSeek = playbackState != null &&
-                        (playbackState.actions and PlaybackState.ACTION_SEEK_TO) != 0L
-                    if (controls != null && supportsSeek) {
+                    val state = playbackState
+                    val supportsSeek = state != null &&
+                        (state.actions and PlaybackState.ACTION_SEEK_TO) != 0L
+                    if (controls != null && supportsSeek && state != null) {
                         val duration = MediaNotificationListener.mediaState.value.durationMs
-                        val rawTarget = playbackState!!.position + 10_000L
+                        val rawTarget = state.position + 10_000L
                         val target = if (duration > 0L) rawTarget.coerceAtMost(duration) else rawTarget
                         controls.seekTo(target)
                         "+10s"

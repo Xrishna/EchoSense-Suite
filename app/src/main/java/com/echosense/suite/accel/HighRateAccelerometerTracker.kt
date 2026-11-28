@@ -208,7 +208,7 @@ class HighRateAccelerometerTracker(context: Context) : SensorEventListener {
         }
 
         if (emitArray != null && cb != null) {
-            cb?.invoke(emitArray!!, emitFs)
+            cb.invoke(emitArray, emitFs)
         }
     }
 
