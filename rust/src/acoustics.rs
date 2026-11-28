@@ -697,8 +697,8 @@ mod tests {
     fn test_schroeder_rt60_and_clarity() {
         let fs = 48_000.0f32;
         let len = (fs * 0.8) as usize;
-        let tau = 0.6f32 / (6.907755f32); // RT60 = 0.60 s -> amplitude decay exp(-t / (RT60 / ln(10^6) * 2))
-        let amp_tau = tau * 2.0;
+        // For energy decay E(t) = exp(-2t / amp_tau) reaching -60 dB (1e-6 = exp(-13.8155)) at RT60 = 0.60 s:
+        let amp_tau = 0.60f32 / 6.907755f32;
         let ir: Vec<f32> = (0..len)
             .map(|i| {
                 if i < 20 {
@@ -749,8 +749,14 @@ mod tests {
     fn test_audio_chain_masking_and_wav() {
         let mut chain = AudioProcessorChain::new(48_000.0);
         chain.configure(48_000.0, true, [0.0, 0.0, 4.0, 0.0, 0.0], 3.0, 0.0, 0.2, true);
-        let (l, r) = chain.process_stereo(0.25, 0.0, 0.15);
-        assert!(l.abs() > 0.0 && r.abs() > 0.005);
+        let mut last_l = 0.0f32;
+        let mut last_r = 0.0f32;
+        for _ in 0..32 {
+            let (l, r) = chain.process_stereo(0.25, 0.0, 0.15);
+            last_l = l;
+            last_r = r;
+        }
+        assert!(last_l.abs() > 0.0 && last_r.abs() > 0.005, "l={last_l}, r={last_r}");
 
         let pink = synthesize_masking_noise(2048, 48_000.0, 1, 1000.0, 42);
         let wav = encode_wav_pcm16(&pink, 48_000);

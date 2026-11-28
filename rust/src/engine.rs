@@ -1292,9 +1292,9 @@ mod android_audio {
             .set_stereo()
             .open_stream()
             .map(|mut s| {
-                let ch = s.get_channel_count();
+                let is_stereo = matches!(s.get_channel_count(), oboe::ChannelCount::Stereo);
                 let _ = s.close();
-                ch >= 2
+                is_stereo
             })
             .map(|b| if b { 1 } else { 0 })
             .unwrap_or(0);

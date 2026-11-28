@@ -443,10 +443,12 @@ mod tests {
 
         let p = vec![1.0f32; FRC_BANDS];
         let mut q = vec![1.0f32; FRC_BANDS];
-        q[0] = 0.2;
-        q[FRC_BANDS - 1] = 1.8;
+        for i in 0..8 {
+            q[i] = 0.1;
+            q[FRC_BANDS - 1 - i] = 1.9;
+        }
         let eps = wasserstein_1d_distance(&p, &q);
-        assert!(eps > 0.02);
+        assert!(eps > 0.05, "eps={eps}");
     }
 
     #[test]
