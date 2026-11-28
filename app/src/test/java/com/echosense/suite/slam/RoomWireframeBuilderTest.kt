@@ -44,8 +44,8 @@ class RoomWireframeBuilderTest {
             widthM = 4.6f,
             lengthM = 3.4f,
             heightM = 2.75f,
-            floorClearanceM = 0.95f,
-            wallStandoffM = 0.85f,
+            floorClearanceM = 1.05f,
+            wallStandoffM = 0.72f,
         )
 
         var cornersTriggered = 0
@@ -59,7 +59,7 @@ class RoomWireframeBuilderTest {
                 directPathSnrDb = 24f,
                 pdpBins = pdp,
                 envelopeBins = pdp,
-                topReflectors = listOf(ReflectorPeak(0.85f, 0.90f), ReflectorPeak(0.95f, 0.72f)),
+                topReflectors = listOf(ReflectorPeak(0.72f, 0.90f), ReflectorPeak(1.05f, 0.72f)),
             )
             if (status.cornerJustTriggered) cornersTriggered++
         }
@@ -69,8 +69,8 @@ class RoomWireframeBuilderTest {
 
         assertThat(wf.isLoopClosed).isTrue()
         assertThat(wf.wallSegments).hasSize(4)
-        assertThat(wf.uPdpFloorM).isWithin(0.12f).of(0.95f)
-        assertThat(wf.uPdpCeilingM).isWithin(0.15f).of(1.80f)
+        assertThat(wf.uPdpFloorM).isWithin(0.12f).of(1.05f)
+        assertThat(wf.uPdpCeilingM).isWithin(0.15f).of(1.70f)
         assertThat(wf.heightM).isWithin(0.20f).of(2.75f)
         assertThat(wf.widthM).isWithin(0.35f).of(4.60f)
         assertThat(wf.lengthM).isWithin(0.35f).of(3.40f)

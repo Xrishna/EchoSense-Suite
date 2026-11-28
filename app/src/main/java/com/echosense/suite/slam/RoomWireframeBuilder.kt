@@ -156,7 +156,12 @@ class RoomWireframeBuilder {
 
         var cornerTriggered = false
         if (turningActive && activePulses >= MIN_PULSES_PER_WALL && settledPulses >= 3) {
-            segmentBreakPulseIndices.add(pulseIdx)
+            val breakIdx = max(currentStart + 3, pulseIdx - (settledPulses - 1))
+            segmentBreakPulseIndices.add(breakIdx)
+            val newWallIdx = segmentBreakPulseIndices.size - 1
+            for (k in breakIdx until frames.size) {
+                frames[k] = frames[k].copy(wallSegmentIndex = newWallIdx)
+            }
             activeSegmentAnchorHeadingDeg = unwrappedHeadingDeg
             turningActive = false
             settledPulses = 0
@@ -281,26 +286,28 @@ class RoomWireframeBuilder {
             val end = breaks[i + 1]
             if (end <= start) continue
             val slice = frames.subList(start, end)
+            val sortedHeadings = slice.map { it.unwrappedHeadingDeg }.sorted()
+            val medianHeading = sortedHeadings[sortedHeadings.size / 2]
+            val steadyFrames = slice.filter {
+                abs(it.unwrappedHeadingDeg - medianHeading) <= 15f
+            }.ifEmpty { slice }
+
             val meanPdp = FloatArray(PDP_BINS)
-            var sumSin = 0.0
-            var sumCos = 0.0
             var snrSum = 0f
-            for (f in slice) {
-                val rad = (f.unwrappedHeadingDeg * DEG_TO_RAD).toDouble()
-                sumCos += cos(rad)
-                sumSin += sin(rad)
+            for (f in steadyFrames) {
                 snrSum += f.directPathSnrDb
                 for (b in 0 until PDP_BINS) {
                     meanPdp[b] += f.pdpBins.getOrElse(b) { 0f }
                 }
             }
-            val invCount = 1f / slice.size.toFloat()
+            val invCount = 1f / steadyFrames.size.toFloat()
             for (b in 0 until PDP_BINS) {
                 meanPdp[b] *= invCount
             }
 
-            val unwrappedMean = unwrapClusterHeading(slice)
-            val walkedLen = (slice.last().walkDistanceM - slice.first().walkDistanceM).coerceAtLeast(0f)
+            val unwrappedMean = unwrapClusterHeading(steadyFrames)
+            val baseWalkM = if (start > 0) frames[start - 1].walkDistanceM else 0f
+            val walkedLen = (slice.last().walkDistanceM - baseWalkM).coerceAtLeast(0f)
             val meanSnr = snrSum * invCount
             val conf = (meanSnr / 24f).coerceIn(0.2f, 1.0f)
 
@@ -308,7 +315,7 @@ class RoomWireframeBuilder {
                 WallSegmentSummary(
                     wallIndex = segments.size,
                     pulseCount = slice.size,
-                    startHeadingDeg = slice.first().unwrappedHeadingDeg,
+                    startHeadingDeg = steadyFrames.first().unwrappedHeadingDeg,
                     meanHeadingDeg = unwrappedMean,
                     walkedLengthM = walkedLen,
                     medianNormalDistanceM = 1.0f,
@@ -379,21 +386,31 @@ class RoomWireframeBuilder {
             uPdp[b] = (uPdp[b] * invMax).coerceIn(0f, 1f)
         }
 
-        val floorBinStart = distanceMToBin(0.45f)
-        val floorBinEnd = distanceMToBin(1.30f)
-        var bestFloorBin = distanceMToBin(0.95f)
+        // Handheld chest/waist floor clearance typically lies in 0.85..1.35 m; widen to 0.45 m if empty.
+        val primaryFloorStart = distanceMToBin(0.85f)
+        val floorBinEnd = distanceMToBin(1.35f)
+        var bestFloorBin = distanceMToBin(1.00f)
         var bestFloorScore = 0.08f
-        for (b in floorBinStart..floorBinEnd) {
+        for (b in primaryFloorStart..floorBinEnd) {
             if (uPdp[b] > bestFloorScore) {
                 bestFloorScore = uPdp[b]
                 bestFloorBin = b
             }
         }
-        val floorM = if (bestFloorScore > 0.08f) binToDistanceM(bestFloorBin) else 0.95f
+        if (bestFloorScore <= 0.08f) {
+            val fallbackStart = distanceMToBin(0.45f)
+            for (b in fallbackStart until primaryFloorStart) {
+                if (uPdp[b] > bestFloorScore) {
+                    bestFloorScore = uPdp[b]
+                    bestFloorBin = b
+                }
+            }
+        }
+        val floorM = if (bestFloorScore > 0.08f) binToDistanceM(bestFloorBin) else 1.00f
 
-        val ceilStart = distanceMToBin(max(1.35f, floorM + 0.55f))
+        val ceilStart = distanceMToBin(max(1.35f, floorM + 0.50f))
         val ceilEnd = distanceMToBin(3.50f)
-        var bestCeilBin = distanceMToBin(1.70f)
+        var bestCeilBin = distanceMToBin(1.65f)
         var bestCeilScore = 0.06f
         for (b in ceilStart..ceilEnd) {
             if (uPdp[b] > bestCeilScore) {
@@ -401,7 +418,7 @@ class RoomWireframeBuilder {
                 bestCeilBin = b
             }
         }
-        val ceilM = if (bestCeilScore > 0.06f) binToDistanceM(bestCeilBin) else 1.70f
+        val ceilM = if (bestCeilScore > 0.06f) binToDistanceM(bestCeilBin) else 1.65f
 
         return Triple(uPdp, floorM, ceilM)
     }
@@ -414,7 +431,7 @@ class RoomWireframeBuilder {
         var bestBin = -1
         var bestAmp = 0.10f
         for (b in 0 until PDP_BINS) {
-            if (abs(b - floorBin) <= 5 || abs(b - ceilBin) <= 5) continue
+            if (abs(b - floorBin) <= 2 || abs(b - ceilBin) <= 2) continue
             val amp = seg.meanPdp[b]
             if (amp > bestAmp) {
                 bestAmp = amp
@@ -569,8 +586,8 @@ object SyntheticRoomSimulator {
         widthM: Float = 4.6f,
         lengthM: Float = 3.4f,
         heightM: Float = 2.75f,
-        floorClearanceM: Float = 0.95f,
-        wallStandoffM: Float = 0.85f,
+        floorClearanceM: Float = 1.05f,
+        wallStandoffM: Float = 0.72f,
     ): List<Triple<Int, ImuPoseState, FloatArray>> {
         val ceilingClearanceM = (heightM - floorClearanceM).coerceIn(1.3f, 3.2f)
         val walkLeg1 = (widthM - 2f * wallStandoffM).coerceAtLeast(1.2f)

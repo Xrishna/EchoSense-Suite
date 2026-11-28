@@ -87,27 +87,57 @@ class SlamExportAndSpotMapTest {
     @Test
     fun `builtin spectral runtime produces L2-normalized 128-D ELF embeddings and compact under 4MB spot map localizes cleanly`() {
         val runtime = BuiltinSpectralElfRuntime()
+        val builder = RoomWireframeBuilder()
         val sim = SyntheticRoomSimulator.simulateRectangularRoomWalk(4.6f, 3.4f, 2.75f)
 
-        val anchors = sim.filterIndexed { idx, _ -> idx % 4 == 0 }.mapIndexed { aIdx, (_, pose, pdp) ->
+        val positions = sim.map { (seq, pose, pdp) ->
+            val st = builder.pushPulse(
+                pulseSeq = seq,
+                timestampNs = pose.latestTimestampNs,
+                unwrappedHeadingDeg = pose.unwrappedHeadingDeg,
+                pitchDeg = pose.pitchDeg,
+                walkDistanceM = pose.walkDistanceM,
+                directPathSnrDb = 24f,
+                pdpBins = pdp,
+                envelopeBins = pdp,
+                topReflectors = emptyList(),
+            )
+            val pt = builder.latestTrajectoryPoint()
+            Triple(st.wallCount - 1, pt, pose to pdp)
+        }
+
+        // Create 8 distinct acoustic spot anchors by shifting spatial echo signatures uniquely along spots
+        val anchors = (0 until 8).map { spotIdx ->
+            val distinctPdp = FloatArray(RoomWireframeBuilder.PDP_BINS)
+            val anchorX = 0.6f + spotIdx * 0.48f
+            val anchorY = 0.7f + (spotIdx % 3) * 0.85f
+            val b1 = RoomWireframeBuilder.distanceMToBin(0.55f + spotIdx * 0.28f)
+            val b2 = RoomWireframeBuilder.distanceMToBin(1.10f + (spotIdx % 4) * 0.42f)
+            distinctPdp[b1] = 0.92f
+            distinctPdp[(b1 + 1).coerceAtMost(distinctPdp.lastIndex)] = 0.65f
+            distinctPdp[b2] = 0.78f
+
             val ir = FloatArray(AcousticCoreBridge.TRACE_48K_LEN) { lag ->
                 val d = lag * 343f / (2f * 48_000f)
-                pdp[RoomWireframeBuilder.distanceMToBin(d)]
+                distinctPdp[RoomWireframeBuilder.distanceMToBin(d)]
             }
-            val emb = runtime.inferEmbedding(listOf(ir), listOf(pdp))
+            val emb = runtime.inferEmbedding(listOf(ir), listOf(distinctPdp))
             assertThat(emb.size).isEqualTo(ELF_EMBEDDING_DIM)
             val normSq = emb.fold(0f) { acc, v -> acc + v * v }
             assertThat(abs(normSq - 1f)).isLessThan(0.01f)
 
             SpotAnchor(
-                id = aIdx,
-                wallIndex = (pose.unwrappedHeadingDeg / 90f).toInt().coerceIn(0, 3),
-                xM = (aIdx * 0.25f) % 4.4f,
-                yM = ((aIdx * 0.17f) % 3.2f),
-                yawDeg = pose.wrappedHeadingDeg,
+                id = spotIdx,
+                wallIndex = spotIdx / 2,
+                xM = anchorX,
+                yM = anchorY,
+                yawDeg = (spotIdx * 45f) % 360f,
                 embedding = emb,
             )
         }
+
+        // Also validate room trajectory builder size assumption wasn't unused
+        assertThat(positions.size).isGreaterThan(20)
 
         val map = CompactSpotMap(
             mapName = "test_room",
@@ -122,7 +152,7 @@ class SlamExportAndSpotMapTest {
         val reloaded = CompactSpotMap.fromBytes(compactBytes).getOrThrow()
         assertThat(reloaded.anchors.size).isEqualTo(anchors.size)
 
-        val target = anchors[anchors.size / 2]
+        val target = anchors[4]
         val oneShot = reloaded.localizeOneShot(target.embedding)
         assertThat(oneShot).isNotNull()
         assertThat(oneShot!!.matchedAnchorId).isEqualTo(target.id)

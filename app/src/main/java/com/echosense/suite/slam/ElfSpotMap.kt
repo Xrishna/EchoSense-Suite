@@ -267,6 +267,7 @@ class ElfTrajectoryFilter(
     private var weights: FloatArray = FloatArray(map.anchors.size) {
         if (map.anchors.isNotEmpty()) 1f / map.anchors.size else 0f
     }
+    private var stepCount: Int = 0
 
     fun resetUniform() {
         val n = map.anchors.size
@@ -274,6 +275,7 @@ class ElfTrajectoryFilter(
             val w = 1f / n.toFloat()
             weights.fill(w)
         }
+        stepCount = 0
     }
 
     fun update(
@@ -295,21 +297,26 @@ class ElfTrajectoryFilter(
         for (j in anchors.indices) {
             val aj = anchors[j]
             val obsSim = CompactSpotMap.cosineSimilarity(q, aj.embedding)
-            val likelihood = exp(((obsSim - 1f) * 6.5f).toDouble()).toFloat()
+            val likelihood = exp(((obsSim - 1f) * 18.0f).toDouble()).toFloat()
 
-            var motionBelief = 0f
-            for (i in anchors.indices) {
-                if (prev[i] < 1e-4f) continue
-                val ai = anchors[i]
-                val predX = ai.xM + deltaWalkM * cos(radHeading)
-                val predY = ai.yM + deltaWalkM * sin(radHeading)
-                val dx = aj.xM - predX
-                val dy = aj.yM - predY
-                val trans = exp((-(dx * dx + dy * dy) * inv2SigPos2).toDouble()).toFloat()
-                motionBelief += prev[i] * trans
+            if (stepCount == 0) {
+                next[j] = likelihood
+            } else {
+                var motionBelief = 0f
+                for (i in anchors.indices) {
+                    if (prev[i] < 1e-4f) continue
+                    val ai = anchors[i]
+                    val predX = ai.xM + deltaWalkM * cos(radHeading)
+                    val predY = ai.yM + deltaWalkM * sin(radHeading)
+                    val dx = aj.xM - predX
+                    val dy = aj.yM - predY
+                    val trans = exp((-(dx * dx + dy * dy) * inv2SigPos2).toDouble()).toFloat()
+                    motionBelief += prev[i] * trans
+                }
+                next[j] = (motionBelief + 1e-5f) * likelihood
             }
-            next[j] = (motionBelief + 1e-4f) * likelihood
         }
+        stepCount += 1
 
         val sum = next.sum().coerceAtLeast(1e-12f)
         for (j in next.indices) {
